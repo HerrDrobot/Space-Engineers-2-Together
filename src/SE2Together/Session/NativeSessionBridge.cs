@@ -1,14 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using Keen.Game2.Client.GameSystems.PlayerControl;
 using Keen.Game2.Game.RuntimeSystems.GameSessions;
+using Keen.Game2.Game.SessionComponents;
 using Keen.Game2.Simulation;
-using Keen.Game2.Simulation.GameSystems.Control;
-using Keen.Game2.Simulation.GameSystems.Ownership;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
 using Keen.Game2.Simulation.RuntimeSystems.CoreScenes;
-using Keen.Game2.Simulation.RuntimeSystems.Saves;
 using Keen.VRage.Core.EngineComponents;
 using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.DCS.Components;
@@ -20,7 +17,7 @@ namespace SE2Together.Session;
 
 /// <summary>
 /// Connects SE2Together to the native GameCoreScene lifecycle, TickManagementComponent,
-/// GameSessionHostComponent / GameSessionClientComponent, lobby visibility, and control changes.
+/// GameSessionHostComponent / GameSessionClientComponent, lobby visibility, and possession changes.
 /// </summary>
 public sealed class NativeSessionBridge : IDisposable
 {
@@ -40,8 +37,8 @@ public sealed class NativeSessionBridge : IDisposable
     private bool? _originalPauseWhenInMenu;
     private long _activeSessionGeneration;
 
-    private ControlPerPlayerData? _trackedControlData;
-    private PropertyChangedEventHandler? _controlChangedHandler;
+    private Entity? _trackedControllerEntity;
+    private PlayerControllerComponent.PossessionChangedSignal.ExternalApi? _possessionChangedHandler;
 
     private bool _disposed;
 
@@ -163,7 +160,16 @@ public sealed class NativeSessionBridge : IDisposable
         }
 
         _logger.Info($"[SessionBridge] Host session started (SessionGen={gen}, Entity='{entity.DebugName}').");
-        ObserveHostedSessionAsync(gen, entity, ((IHostedGameSessionProvider)hostComp).HostedGameSession);
+        ObserveTask(
+            ((IHostedGameSessionProvider)hostComp).HostedGameSession,
+            hostedSession => OnHostedSessionReady(gen, entity, hostedSession),
+            ex =>
+            {
+                if (_sessionState.TryFault(gen, ex.Message))
+                {
+                    _logger.Error($"[SessionBridge] Hosted session failed (SessionGen={gen}): {ex.Message}");
+                }
+            });
     }
 
     private void HandleClientEntityAdded(Entity entity, GameSessionClientComponent clientComp)
@@ -180,64 +186,80 @@ public sealed class NativeSessionBridge : IDisposable
             gen = _sessionState.BeginSession(SessionRole.Client);
             _activeSessionGeneration = gen;
             _probes.ClearForGeneration(gen);
+            _sessionState.TryAdvance(gen, SessionLifecycleState.Handshaking);
             ApplyMultiplayerPauseSettingLocked();
             _coreScene?.OnBeforeEntityRemoved.Add(entity, _onSessionEntityRemoved);
         }
 
         _logger.Info($"[SessionBridge] Client session started (SessionGen={gen}, Entity='{entity.DebugName}').");
-        ObserveClientSessionAsync(gen, entity, clientComp.GameSession);
+        ObserveTask(
+            clientComp.GameSession,
+            _ => OnClientSessionReady(gen, entity),
+            ex =>
+            {
+                if (_sessionState.TryFault(gen, ex.Message))
+                {
+                    _logger.Error($"[SessionBridge] Client session failed (SessionGen={gen}): {ex.Message}");
+                }
+            });
     }
 
-    private async void ObserveHostedSessionAsync(long sessionGen, Entity hostEntity, Task<IHostedGameSession> sessionTask)
+    private void OnHostedSessionReady(long sessionGen, Entity hostEntity, IHostedGameSession hostedSession)
     {
-        try
+        if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
         {
-            IHostedGameSession hostedSession = await sessionTask;
-            if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
-            {
-                return;
-            }
-
-            JoinableSessionType targetVisibility = ParseVisibility(_config.DefaultLobbyVisibility);
-            hostedSession.SetJoinableType(targetVisibility);
-            hostedSession.SetJoinableMaxPlayers(_config.MaxPlayers);
-
-            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
-            _logger.Info($"[SessionBridge] Hosted session ready (SessionGen={sessionGen}, Visibility={targetVisibility}, MaxPlayers={_config.MaxPlayers}).");
-            TryAttachControlTracking(sessionGen, hostEntity);
+            return;
         }
-        catch (Exception ex)
-        {
-            if (_sessionState.TryFault(sessionGen, ex.Message))
-            {
-                _logger.Error($"[SessionBridge] Hosted session failed (SessionGen={sessionGen}): {ex.Message}");
-            }
-        }
+
+        JoinableSessionType targetVisibility = ParseVisibility(_config.DefaultLobbyVisibility);
+        hostedSession.SetJoinableType(targetVisibility);
+        hostedSession.SetJoinableMaxPlayers(_config.MaxPlayers);
+
+        _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
+        _logger.Info($"[SessionBridge] Hosted session ready (SessionGen={sessionGen}, Visibility={targetVisibility}, MaxPlayers={_config.MaxPlayers}).");
+        TryAttachControlTracking(sessionGen, hostEntity);
     }
 
-    private async void ObserveClientSessionAsync(long sessionGen, Entity clientEntity, Task<IGameSession> sessionTask)
+    private void OnClientSessionReady(long sessionGen, Entity clientEntity)
     {
-        try
+        if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
         {
-            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Handshaking);
-            await sessionTask;
-            if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
-            {
-                return;
-            }
+            return;
+        }
 
-            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.LoadingWorld);
-            TryAttachControlTracking(sessionGen, clientEntity);
-            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
-            _logger.Info($"[SessionBridge] Client session ready (SessionGen={sessionGen}).");
-        }
-        catch (Exception ex)
+        _sessionState.TryAdvance(sessionGen, SessionLifecycleState.LoadingWorld);
+        TryAttachControlTracking(sessionGen, clientEntity);
+        _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
+        _logger.Info($"[SessionBridge] Client session ready (SessionGen={sessionGen}).");
+    }
+
+    private static void ObserveTask<T>(Task<T> task, Action<T> onSuccess, Action<Exception> onError)
+    {
+        var awaiter = task.GetAwaiter();
+        if (awaiter.IsCompleted)
         {
-            if (_sessionState.TryFault(sessionGen, ex.Message))
+            try
             {
-                _logger.Error($"[SessionBridge] Client session failed (SessionGen={sessionGen}): {ex.Message}");
+                onSuccess(awaiter.GetResult());
             }
+            catch (Exception ex)
+            {
+                onError(ex);
+            }
+            return;
         }
+
+        awaiter.OnCompleted(() =>
+        {
+            try
+            {
+                onSuccess(awaiter.GetResult());
+            }
+            catch (Exception ex)
+            {
+                onError(ex);
+            }
+        });
     }
 
     private void TryAttachControlTracking(long sessionGen, Entity coreEntity)
@@ -250,38 +272,35 @@ public sealed class NativeSessionBridge : IDisposable
         }
 
         ClientPlayersSessionComponent? players = ownedSession.SessionComponents.Get<ClientPlayersSessionComponent>();
-        if (players is null)
-        {
-            return;
-        }
-
-        ControlPerPlayerData? controlData = ownedSession.PerPlayerData?.GetPerPlayerData<ControlPerPlayerData>(players.LocalPlayerIdentity);
-        if (controlData is null)
+        Entity? controllerEntity = players?.LocalPlayerController?.Entity;
+        if (controllerEntity is null)
         {
             return;
         }
 
         lock (_gate)
         {
-            if (_sessionState.Snapshot.SessionGeneration != sessionGen)
+            if (_sessionState.Snapshot.SessionGeneration != sessionGen || _trackedControllerEntity == controllerEntity)
             {
                 return;
             }
 
             DetachControlTrackingLocked();
-            _trackedControlData = controlData;
-            _controlChangedHandler = (_, e) =>
+            _trackedControllerEntity = controllerEntity;
+            _possessionChangedHandler = (_, controllable, isPossessed) =>
             {
-                if (e.PropertyName == nameof(ControlPerPlayerData.LastControlledEntity))
+                if (!isPossessed)
                 {
-                    long controlGen = _sessionState.IncrementControlGeneration(sessionGen);
-                    if (controlGen > 0)
-                    {
-                        _logger.Info($"[SessionBridge] Control changed (SessionGen={sessionGen}, ControlGen={controlGen}, Entity='{controlData.LastControlledEntity?.DebugName ?? "none"}').");
-                    }
+                    return;
+                }
+
+                long controlGen = _sessionState.IncrementControlGeneration(sessionGen);
+                if (controlGen > 0)
+                {
+                    _logger.Info($"[SessionBridge] Possession changed (SessionGen={sessionGen}, ControlGen={controlGen}, Controllable='{controllable?.GetType().Name ?? "unknown"}').");
                 }
             };
-            controlData.PropertyChanged += _controlChangedHandler;
+            PlayerControllerComponent.PossessionChangedSignal.Subscribe(controllerEntity, _possessionChangedHandler);
         }
     }
 
@@ -313,12 +332,12 @@ public sealed class NativeSessionBridge : IDisposable
 
     private void DetachControlTrackingLocked()
     {
-        if (_trackedControlData is not null && _controlChangedHandler is not null)
+        if (_trackedControllerEntity is not null && _possessionChangedHandler is not null)
         {
-            _trackedControlData.PropertyChanged -= _controlChangedHandler;
+            PlayerControllerComponent.PossessionChangedSignal.Unsubscribe(_trackedControllerEntity, _possessionChangedHandler);
         }
-        _trackedControlData = null;
-        _controlChangedHandler = null;
+        _trackedControllerEntity = null;
+        _possessionChangedHandler = null;
     }
 
     private void ApplyMultiplayerPauseSettingLocked()
