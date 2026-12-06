@@ -1,5 +1,5 @@
 using System;
-using System.Threading;
+using System.Collections.Generic;
 
 namespace SE2Together.Session;
 
@@ -30,12 +30,14 @@ public readonly record struct SessionSnapshot(
 
 /// <summary>
 /// Thread-safe, generation-tracked session lifecycle state.
+/// Ended or faulted session tokens are irrevocably invalidated so late callbacks cannot revive them.
 /// </summary>
 public sealed class SessionStateTracker
 {
     private readonly object _gate = new();
     private long _sessionGeneration;
     private long _controlGeneration;
+    private bool _activeSessionOpen;
     private SessionLifecycleState _lifecycle = SessionLifecycleState.Disconnected;
     private SessionRole _role = SessionRole.None;
     private string? _lastError;
@@ -53,10 +55,16 @@ public sealed class SessionStateTracker
 
     public long BeginSession(SessionRole role)
     {
+        if (role == SessionRole.None)
+        {
+            throw new ArgumentException("Session role must be Host or Client.", nameof(role));
+        }
+
         lock (_gate)
         {
             _sessionGeneration++;
             _controlGeneration++;
+            _activeSessionOpen = true;
             _role = role;
             _lifecycle = SessionLifecycleState.Connecting;
             _lastError = null;
@@ -68,11 +76,12 @@ public sealed class SessionStateTracker
     {
         lock (_gate)
         {
-            if (_sessionGeneration != expectedGeneration)
+            if (!_activeSessionOpen || _sessionGeneration != expectedGeneration)
             {
                 return false;
             }
-            if (_lifecycle == SessionLifecycleState.Disconnecting || _lifecycle == SessionLifecycleState.Disconnected)
+
+            if (!IsValidTransition(_lifecycle, nextState))
             {
                 return false;
             }
@@ -86,7 +95,12 @@ public sealed class SessionStateTracker
     {
         lock (_gate)
         {
-            if (_sessionGeneration != expectedSessionGeneration)
+            if (!_activeSessionOpen || _sessionGeneration != expectedSessionGeneration)
+            {
+                return -1;
+            }
+
+            if (_lifecycle is SessionLifecycleState.Disconnecting or SessionLifecycleState.Disconnected or SessionLifecycleState.Faulted)
             {
                 return -1;
             }
@@ -99,29 +113,55 @@ public sealed class SessionStateTracker
     {
         lock (_gate)
         {
-            if (_sessionGeneration != expectedGeneration)
+            if (!_activeSessionOpen || _sessionGeneration != expectedGeneration)
             {
                 return false;
             }
 
+            _activeSessionOpen = false;
             _lifecycle = SessionLifecycleState.Faulted;
             _lastError = error;
             return true;
         }
     }
 
-    public void EndSession(long expectedGeneration)
+    public bool EndSession(long expectedGeneration)
     {
         lock (_gate)
         {
-            if (_sessionGeneration != expectedGeneration)
+            if (!_activeSessionOpen || _sessionGeneration != expectedGeneration)
             {
-                return;
+                return false;
             }
 
+            _activeSessionOpen = false;
             _lifecycle = SessionLifecycleState.Disconnected;
             _role = SessionRole.None;
             _controlGeneration++;
+            return true;
         }
+    }
+
+    private static bool IsValidTransition(SessionLifecycleState current, SessionLifecycleState next)
+    {
+        if (current == next)
+        {
+            return true;
+        }
+
+        return (current, next) switch
+        {
+            (SessionLifecycleState.Connecting, SessionLifecycleState.Handshaking) => true,
+            (SessionLifecycleState.Connecting, SessionLifecycleState.LoadingWorld) => true,
+            (SessionLifecycleState.Connecting, SessionLifecycleState.Ready) => true,
+            (SessionLifecycleState.Connecting, SessionLifecycleState.Disconnecting) => true,
+            (SessionLifecycleState.Handshaking, SessionLifecycleState.LoadingWorld) => true,
+            (SessionLifecycleState.Handshaking, SessionLifecycleState.Ready) => true,
+            (SessionLifecycleState.Handshaking, SessionLifecycleState.Disconnecting) => true,
+            (SessionLifecycleState.LoadingWorld, SessionLifecycleState.Ready) => true,
+            (SessionLifecycleState.LoadingWorld, SessionLifecycleState.Disconnecting) => true,
+            (SessionLifecycleState.Ready, SessionLifecycleState.Disconnecting) => true,
+            _ => false
+        };
     }
 }

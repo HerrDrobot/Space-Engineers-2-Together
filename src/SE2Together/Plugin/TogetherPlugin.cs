@@ -22,10 +22,12 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
     private readonly TogetherLogger _logger;
     private readonly TogetherConfig _config;
     private readonly NativeSessionBridge _sessionBridge;
+    private readonly ConflictReport _conflictReport;
     private readonly Action<EngineBuilder> _beforeEngineHandler;
     private readonly Action<List<VRageProject>> _beforeProjectsHandler;
+    private CompatibilityCheckResult? _compatibilityResult;
+    private bool _bridgeActivated;
     private int _disposed;
-    private bool _compatibilityChecked;
 
     public TogetherPlugin(PluginHost host)
     {
@@ -39,14 +41,18 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _logger.Info($"Protocol={TogetherProductInfo.ProtocolId} | ExpectedBuild={TogetherProductInfo.ExpectedGameBuild} | DllSha256={dllHash}");
         _logger.Info($"PluginDir={_pluginDirectory}");
 
-        ConflictReport conflicts = PluginConflictDetector.Detect(_host, _pluginDirectory);
-        if (conflicts.HasConflict)
+        _conflictReport = PluginConflictDetector.Detect(_host, _pluginDirectory);
+        foreach (string note in _conflictReport.InformationalNotes)
         {
-            foreach (string finding in conflicts.Findings)
+            _logger.Info($"[ConflictCheck] {note}");
+        }
+        if (_conflictReport.HasActiveConflict)
+        {
+            foreach (string finding in _conflictReport.ActiveConflicts)
             {
                 _logger.Error($"[CONFLICT] {finding}");
             }
-            _logger.Error("[CONFLICT] Legacy co-op mod detected. SE2Together will not apply invasive patches while a conflicting mod is present.");
+            _logger.Error("[CONFLICT] Active or requested legacy co-op plugin detected. SE2Together will remain disabled.");
         }
 
         _config = TogetherConfig.LoadOrCreate(_pluginDirectory, msg => _logger.Warn(msg));
@@ -57,7 +63,7 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _beforeEngineHandler = OnBeforeEngineInstantiated;
         _beforeProjectsHandler = OnBeforeProjectsLoaded;
 
-        if (!conflicts.HasConflict)
+        if (!_conflictReport.HasActiveConflict)
         {
             _host.OnBeforeEngineInstantiated += _beforeEngineHandler;
             _host.OnBeforeProjectsLoaded += _beforeProjectsHandler;
@@ -66,26 +72,38 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _logger.Flush();
     }
 
+    public static bool ShouldActivateBridge(ConflictReport conflicts, CompatibilityCheckResult compatibility)
+    {
+        return !conflicts.HasActiveConflict && compatibility.IsCompatible;
+    }
+
     private void OnBeforeEngineInstantiated(EngineBuilder engineBuilder)
     {
-        RunCompatibilityCheckOnce();
+        CompatibilityCheckResult compat = EnsureCompatibilityChecked();
+        if (!ShouldActivateBridge(_conflictReport, compat))
+        {
+            _logger.Error("[Compatibility] Required engine bindings failed. NativeSessionBridge activation aborted.");
+            return;
+        }
+
+        _bridgeActivated = true;
         _sessionBridge.OnBeforeEngineInstantiated(engineBuilder);
     }
 
     private void OnBeforeProjectsLoaded(List<VRageProject> projects)
     {
-        RunCompatibilityCheckOnce();
+        EnsureCompatibilityChecked();
     }
 
-    private void RunCompatibilityCheckOnce()
+    private CompatibilityCheckResult EnsureCompatibilityChecked()
     {
-        if (_compatibilityChecked)
+        if (_compatibilityResult is not null)
         {
-            return;
+            return _compatibilityResult;
         }
-        _compatibilityChecked = true;
 
         CompatibilityCheckResult compat = EngineCompatibilityChecker.Check();
+        _compatibilityResult = compat;
         _logger.Info($"[Compatibility] DetectedGameBuild={compat.DetectedGameBuild}, IsCompatible={compat.IsCompatible}");
         foreach (string warn in compat.Warnings)
         {
@@ -95,6 +113,7 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         {
             _logger.Error($"[Compatibility] {err}");
         }
+        return compat;
     }
 
     public void Dispose()
@@ -108,7 +127,7 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _host.OnBeforeProjectsLoaded -= _beforeProjectsHandler;
 
         _sessionBridge.Dispose();
-        _logger.Info($"=== {TogetherProductInfo.ProductName} disposed cleanly ===");
+        _logger.Info($"=== {TogetherProductInfo.ProductName} disposed cleanly (BridgeActivated={_bridgeActivated}) ===");
         _logger.Dispose();
     }
 }

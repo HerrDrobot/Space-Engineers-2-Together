@@ -49,6 +49,19 @@ if (Test-Path $pdbPath) {
     Copy-Item $pdbPath (Join-Path $payloadDir "SE2Together.pdb") -Force
 }
 
+$launcherContent = @"
+@echo off
+setlocal
+set "GAME_DIR=%~dp0..\.."
+if not exist "%GAME_DIR%\SpaceEngineers2.exe" (
+    echo SpaceEngineers2.exe not found at "%GAME_DIR%".
+    pause
+    exit /b 1
+)
+start "" "%GAME_DIR%\SpaceEngineers2.exe" -plugins:Game2\Plugins\SE2Together\SE2Together.dll
+"@
+Set-Content (Join-Path $payloadDir "Start-SE2Together.bat") $launcherContent -Encoding ASCII
+
 $zipName = "$packagePrefix$candidateVersion-stage.zip"
 $zipPath = Join-Path $stageDir $zipName
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }

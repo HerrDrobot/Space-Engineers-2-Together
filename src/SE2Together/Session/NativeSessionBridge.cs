@@ -1,35 +1,48 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
+using System.ComponentModel;
+using Keen.Game2.Client.GameSystems.PlayerControl;
+using Keen.Game2.Game.RuntimeSystems.GameSessions;
 using Keen.Game2.Simulation;
+using Keen.Game2.Simulation.GameSystems.Control;
+using Keen.Game2.Simulation.GameSystems.Ownership;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
+using Keen.Game2.Simulation.RuntimeSystems.CoreScenes;
+using Keen.Game2.Simulation.RuntimeSystems.Saves;
 using Keen.VRage.Core.EngineComponents;
-using Keen.VRage.Core.Game.Systems;
+using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.DCS.Components;
-using Keen.VRage.DCS.Scenes;
+using Keen.VRage.Library.Threading;
 using SE2Together.Core;
 using SE2Together.Diagnostics;
 
 namespace SE2Together.Session;
 
 /// <summary>
-/// Minimal native session bridge for Etappe A:
-/// enables native multiplayer, configures MaxPlayers=4, prevents ESC auto-pause in multiplayer,
-/// and tracks session/control generations cleanly.
+/// Connects SE2Together to the native GameCoreScene lifecycle, TickManagementComponent,
+/// GameSessionHostComponent / GameSessionClientComponent, lobby visibility, and control changes.
 /// </summary>
 public sealed class NativeSessionBridge : IDisposable
 {
-    private static readonly Type? TickManagementType =
-        Type.GetType("Keen.Game2.TickManagementComponent, SpaceEngineers2");
-    private static readonly PropertyInfo? PauseWhenInMenuProp =
-        TickManagementType?.GetProperty("PauseWhenInMenu", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
     private readonly TogetherConfig _config;
     private readonly TogetherLogger _logger;
     private readonly SessionStateTracker _sessionState;
     private readonly DistanceProbeCollector _probes;
+    private readonly TickManagementAdapter _tickAdapter;
     private readonly object _gate = new();
-    private Scene? _coreScene;
+
+    private GameCoreScene? _coreScene;
+    private Action<Entity>? _onCoreEntityAdded;
+    private readonly HashSet<Entity> _trackedSessionEntities = new();
+    private readonly Action<Entity> _onSessionEntityRemoved;
+
+    private object? _tickManagementComponent;
+    private bool? _originalPauseWhenInMenu;
+    private long _activeSessionGeneration;
+
+    private ControlPerPlayerData? _trackedControlData;
+    private PropertyChangedEventHandler? _controlChangedHandler;
+
     private bool _disposed;
 
     public SessionStateTracker State => _sessionState;
@@ -41,6 +54,8 @@ public sealed class NativeSessionBridge : IDisposable
         _logger = logger;
         _sessionState = new SessionStateTracker();
         _probes = new DistanceProbeCollector();
+        _tickAdapter = new TickManagementAdapter();
+        _onSessionEntityRemoved = OnSessionEntityRemoved;
     }
 
     public void OnBeforeEngineInstantiated(EngineBuilder engineBuilder)
@@ -56,15 +71,24 @@ public sealed class NativeSessionBridge : IDisposable
 
         _logger.Info($"[SessionBridge] Enabled GameFeatureConfig.MultiplayerEnabled=true, MaxPlayers={coreConfig.MaxPlayers}");
 
-        lock (_gate)
+        GameCoreScene? coreScene = engineBuilder.SceneBuilder.UserObject as GameCoreScene;
+        if (coreScene is null)
         {
-            _coreScene = engineBuilder.SceneBuilder.UserObject as Scene;
+            _logger.Error("[SessionBridge] EngineBuilder.SceneBuilder.UserObject is not GameCoreScene; lifecycle hooks skipped.");
+            return;
         }
 
-        engineBuilder.EntityBuilder.OnEntityAllocatedCallback += OnCoreEntityAllocated;
+        lock (_gate)
+        {
+            _coreScene = coreScene;
+            _onCoreEntityAdded = OnCoreEntityAdded;
+            coreScene.OnEntityAdded.Add(_onCoreEntityAdded);
+        }
+
+        _logger.Info("[SessionBridge] Subscribed to GameCoreScene.OnEntityAdded.");
     }
 
-    private void OnCoreEntityAllocated(Entity entity)
+    private void OnCoreEntityAdded(Entity entity)
     {
         if (_disposed)
         {
@@ -73,42 +97,266 @@ public sealed class NativeSessionBridge : IDisposable
 
         try
         {
-            if (_config.DisableAutoPauseInMultiplayer && TickManagementType is not null && PauseWhenInMenuProp is not null)
+            object? tickComp = _tickAdapter.TryFindInEntity(entity);
+            if (tickComp is not null)
             {
-                foreach (Component comp in entity.Components)
+                lock (_gate)
                 {
-                    if (TickManagementType.IsInstanceOfType(comp))
+                    _tickManagementComponent = tickComp;
+                    if (_tickAdapter.TryGetPauseWhenInMenu(tickComp, out bool initialValue))
                     {
-                        if (PauseWhenInMenuProp.GetValue(comp) is true)
+                        _originalPauseWhenInMenu = initialValue;
+                        _logger.Info($"[SessionBridge] Bound TickManagementComponent (PauseWhenInMenu={initialValue}).");
+                        if (_activeSessionGeneration > 0 && _config.DisableAutoPauseInMultiplayer)
                         {
-                            PauseWhenInMenuProp.SetValue(comp, false);
-                            _logger.Info("[SessionBridge] Set TickManagementComponent.PauseWhenInMenu = false so ESC does not pause multiplayer.");
+                            ApplyMultiplayerPauseSettingLocked();
                         }
-                        break;
                     }
                 }
             }
 
-            string entityName = entity.DebugName ?? entity.GetHashCode().ToString();
-            if (entity.TryGet<Keen.Game2.Game.RuntimeSystems.GameSessions.GameSessionHostComponent>() is not null)
+            GameSessionHostComponent? hostComp = entity.TryGet<GameSessionHostComponent>();
+            if (hostComp is not null)
             {
-                long gen = _sessionState.BeginSession(SessionRole.Host);
-                _probes.ClearForGeneration(gen);
-                _sessionState.TryAdvance(gen, SessionLifecycleState.LoadingWorld);
-                _logger.Info($"[SessionBridge] Detected GameSessionHostComponent on '{entityName}' (SessionGen={gen}).");
+                HandleHostEntityAdded(entity, hostComp);
+                return;
             }
-            else if (entity.TryGet<Keen.Game2.Game.RuntimeSystems.GameSessions.GameSessionClientComponent>() is not null)
+
+            GameSessionClientComponent? clientComp = entity.TryGet<GameSessionClientComponent>();
+            if (clientComp is not null)
             {
-                long gen = _sessionState.BeginSession(SessionRole.Client);
-                _probes.ClearForGeneration(gen);
-                _sessionState.TryAdvance(gen, SessionLifecycleState.Connecting);
-                _logger.Info($"[SessionBridge] Detected GameSessionClientComponent on '{entityName}' (SessionGen={gen}).");
+                HandleClientEntityAdded(entity, clientComp);
+                return;
+            }
+
+            // Host's local GameClient entity has WorldSessionComponent (without GameSessionClientComponent).
+            if (_activeSessionGeneration > 0 &&
+                _sessionState.Snapshot.Role == SessionRole.Host &&
+                entity.TryGet<WorldSessionComponent>() is not null)
+            {
+                TryAttachControlTracking(_activeSessionGeneration, entity);
             }
         }
         catch (Exception ex)
         {
-            _logger.Warn($"[SessionBridge] Error inspecting allocated core entity: {ex.Message}");
+            _logger.Warn($"[SessionBridge] Error inspecting CoreScene entity: {ex.Message}");
         }
+    }
+
+    private void HandleHostEntityAdded(Entity entity, GameSessionHostComponent hostComp)
+    {
+        long gen;
+        lock (_gate)
+        {
+            if (!_trackedSessionEntities.Add(entity))
+            {
+                return;
+            }
+
+            EndActiveSessionLocked("Replaced by new Host session");
+            gen = _sessionState.BeginSession(SessionRole.Host);
+            _activeSessionGeneration = gen;
+            _probes.ClearForGeneration(gen);
+            _sessionState.TryAdvance(gen, SessionLifecycleState.LoadingWorld);
+            ApplyMultiplayerPauseSettingLocked();
+            _coreScene?.OnBeforeEntityRemoved.Add(entity, _onSessionEntityRemoved);
+        }
+
+        _logger.Info($"[SessionBridge] Host session started (SessionGen={gen}, Entity='{entity.DebugName}').");
+        ObserveHostedSessionAsync(gen, entity, ((IHostedGameSessionProvider)hostComp).HostedGameSession);
+    }
+
+    private void HandleClientEntityAdded(Entity entity, GameSessionClientComponent clientComp)
+    {
+        long gen;
+        lock (_gate)
+        {
+            if (!_trackedSessionEntities.Add(entity))
+            {
+                return;
+            }
+
+            EndActiveSessionLocked("Replaced by new Client session");
+            gen = _sessionState.BeginSession(SessionRole.Client);
+            _activeSessionGeneration = gen;
+            _probes.ClearForGeneration(gen);
+            ApplyMultiplayerPauseSettingLocked();
+            _coreScene?.OnBeforeEntityRemoved.Add(entity, _onSessionEntityRemoved);
+        }
+
+        _logger.Info($"[SessionBridge] Client session started (SessionGen={gen}, Entity='{entity.DebugName}').");
+        ObserveClientSessionAsync(gen, entity, clientComp.GameSession);
+    }
+
+    private async void ObserveHostedSessionAsync(long sessionGen, Entity hostEntity, Task<IHostedGameSession> sessionTask)
+    {
+        try
+        {
+            IHostedGameSession hostedSession = await sessionTask;
+            if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
+            {
+                return;
+            }
+
+            JoinableSessionType targetVisibility = ParseVisibility(_config.DefaultLobbyVisibility);
+            hostedSession.SetJoinableType(targetVisibility);
+            hostedSession.SetJoinableMaxPlayers(_config.MaxPlayers);
+
+            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
+            _logger.Info($"[SessionBridge] Hosted session ready (SessionGen={sessionGen}, Visibility={targetVisibility}, MaxPlayers={_config.MaxPlayers}).");
+            TryAttachControlTracking(sessionGen, hostEntity);
+        }
+        catch (Exception ex)
+        {
+            if (_sessionState.TryFault(sessionGen, ex.Message))
+            {
+                _logger.Error($"[SessionBridge] Hosted session failed (SessionGen={sessionGen}): {ex.Message}");
+            }
+        }
+    }
+
+    private async void ObserveClientSessionAsync(long sessionGen, Entity clientEntity, Task<IGameSession> sessionTask)
+    {
+        try
+        {
+            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Handshaking);
+            await sessionTask;
+            if (_disposed || _sessionState.Snapshot.SessionGeneration != sessionGen)
+            {
+                return;
+            }
+
+            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.LoadingWorld);
+            TryAttachControlTracking(sessionGen, clientEntity);
+            _sessionState.TryAdvance(sessionGen, SessionLifecycleState.Ready);
+            _logger.Info($"[SessionBridge] Client session ready (SessionGen={sessionGen}).");
+        }
+        catch (Exception ex)
+        {
+            if (_sessionState.TryFault(sessionGen, ex.Message))
+            {
+                _logger.Error($"[SessionBridge] Client session failed (SessionGen={sessionGen}): {ex.Message}");
+            }
+        }
+    }
+
+    private void TryAttachControlTracking(long sessionGen, Entity coreEntity)
+    {
+        WorldSessionComponent? worldSession = coreEntity.TryGet<WorldSessionComponent>();
+        Keen.VRage.Core.Game.Systems.Session? ownedSession = worldSession?.OwnedSession;
+        if (ownedSession is null)
+        {
+            return;
+        }
+
+        ClientPlayersSessionComponent? players = ownedSession.SessionComponents.Get<ClientPlayersSessionComponent>();
+        if (players is null)
+        {
+            return;
+        }
+
+        ControlPerPlayerData? controlData = ownedSession.PerPlayerData?.GetPerPlayerData<ControlPerPlayerData>(players.LocalPlayerIdentity);
+        if (controlData is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_sessionState.Snapshot.SessionGeneration != sessionGen)
+            {
+                return;
+            }
+
+            DetachControlTrackingLocked();
+            _trackedControlData = controlData;
+            _controlChangedHandler = (_, e) =>
+            {
+                if (e.PropertyName == nameof(ControlPerPlayerData.LastControlledEntity))
+                {
+                    long controlGen = _sessionState.IncrementControlGeneration(sessionGen);
+                    if (controlGen > 0)
+                    {
+                        _logger.Info($"[SessionBridge] Control changed (SessionGen={sessionGen}, ControlGen={controlGen}, Entity='{controlData.LastControlledEntity?.DebugName ?? "none"}').");
+                    }
+                }
+            };
+            controlData.PropertyChanged += _controlChangedHandler;
+        }
+    }
+
+    private void OnSessionEntityRemoved(Entity entity)
+    {
+        lock (_gate)
+        {
+            _trackedSessionEntities.Remove(entity);
+            _coreScene?.OnBeforeEntityRemoved.Remove(entity, _onSessionEntityRemoved);
+            EndActiveSessionLocked("Session entity removed from GameCoreScene");
+        }
+    }
+
+    private void EndActiveSessionLocked(string reason)
+    {
+        DetachControlTrackingLocked();
+        RestorePauseSettingLocked();
+
+        if (_activeSessionGeneration > 0)
+        {
+            long gen = _activeSessionGeneration;
+            _activeSessionGeneration = 0;
+            if (_sessionState.EndSession(gen))
+            {
+                _logger.Info($"[SessionBridge] Session ended (SessionGen={gen}, Reason={reason}).");
+            }
+        }
+    }
+
+    private void DetachControlTrackingLocked()
+    {
+        if (_trackedControlData is not null && _controlChangedHandler is not null)
+        {
+            _trackedControlData.PropertyChanged -= _controlChangedHandler;
+        }
+        _trackedControlData = null;
+        _controlChangedHandler = null;
+    }
+
+    private void ApplyMultiplayerPauseSettingLocked()
+    {
+        if (!_config.DisableAutoPauseInMultiplayer || _tickManagementComponent is null)
+        {
+            return;
+        }
+
+        if (_tickAdapter.TrySetPauseWhenInMenu(_tickManagementComponent, false, out bool prev))
+        {
+            _logger.Info($"[SessionBridge] TickManagementComponent.PauseWhenInMenu: {prev} -> False (Multiplayer active).");
+        }
+    }
+
+    private void RestorePauseSettingLocked()
+    {
+        if (_tickManagementComponent is null || !_originalPauseWhenInMenu.HasValue)
+        {
+            return;
+        }
+
+        bool target = _originalPauseWhenInMenu.Value;
+        if (_tickAdapter.TrySetPauseWhenInMenu(_tickManagementComponent, target, out bool prev) && prev != target)
+        {
+            _logger.Info($"[SessionBridge] TickManagementComponent.PauseWhenInMenu restored: {prev} -> {target}.");
+        }
+    }
+
+    public static JoinableSessionType ParseVisibility(string visibility)
+    {
+        return visibility switch
+        {
+            "Public" => JoinableSessionType.Public,
+            "Hidden" => JoinableSessionType.Hidden,
+            "Private" => JoinableSessionType.Private,
+            _ => JoinableSessionType.FriendsOnly
+        };
     }
 
     public void Dispose()
@@ -120,13 +368,24 @@ public sealed class NativeSessionBridge : IDisposable
                 return;
             }
             _disposed = true;
-            _coreScene = null;
-        }
 
-        SessionSnapshot snap = _sessionState.Snapshot;
-        if (snap.Lifecycle != SessionLifecycleState.Disconnected)
-        {
-            _sessionState.EndSession(snap.SessionGeneration);
+            if (_coreScene is not null)
+            {
+                if (_onCoreEntityAdded is not null)
+                {
+                    _coreScene.OnEntityAdded.Remove(_onCoreEntityAdded);
+                    _onCoreEntityAdded = null;
+                }
+
+                foreach (Entity entity in _trackedSessionEntities)
+                {
+                    _coreScene.OnBeforeEntityRemoved.Remove(entity, _onSessionEntityRemoved);
+                }
+                _trackedSessionEntities.Clear();
+                _coreScene = null;
+            }
+
+            EndActiveSessionLocked("Plugin disposed");
         }
     }
 }

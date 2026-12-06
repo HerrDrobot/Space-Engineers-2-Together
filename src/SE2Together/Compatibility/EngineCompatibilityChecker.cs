@@ -2,13 +2,19 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using Keen.Game2.Client.GameSystems.PlayerControl;
 using Keen.Game2.Client.WorldObjects.Character;
+using Keen.Game2.Game.RuntimeSystems.GameSessions;
 using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.GameSystems.Control;
 using Keen.Game2.Simulation.GameSystems.SceneSubset;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
+using Keen.Game2.Simulation.RuntimeSystems.CoreScenes;
+using Keen.Game2.Simulation.RuntimeSystems.Saves;
+using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.Core.Services.Networking;
 using SE2Together.Core;
+using SE2Together.Session;
 
 namespace SE2Together.Compatibility;
 
@@ -19,7 +25,8 @@ public sealed record CompatibilityCheckResult(
     IReadOnlyList<string> Warnings);
 
 /// <summary>
-/// Validates native engine metadata and contracts at startup against the expected game build.
+/// Validates required native engine metadata/bindings and optional diagnostic bindings at startup.
+/// Required binding errors set IsCompatible=false and block engine activation.
 /// </summary>
 public static class EngineCompatibilityChecker
 {
@@ -35,73 +42,93 @@ public static class EngineCompatibilityChecker
             warnings.Add($"Game build mismatch: expected {TogetherProductInfo.ExpectedGameBuild}, detected {detectedBuild}.");
         }
 
+        // Required core multiplayer & session lifecycle contracts
         CheckField(typeof(GameFeatureConfig), nameof(GameFeatureConfig.MultiplayerEnabled), typeof(bool), isStatic: true, errors);
         CheckField(typeof(GameCoreConfigurationObjectBuilder), nameof(GameCoreConfigurationObjectBuilder.MaxPlayers), typeof(int), isStatic: false, errors);
-        CheckProperty(typeof(ControlPerPlayerData), nameof(ControlPerPlayerData.LastControlledEntity), expectedType: null, errors);
+        CheckField(typeof(GameCoreScene), nameof(GameCoreScene.OnEntityAdded), expectedType: null, isStatic: false, errors);
+        CheckField(typeof(GameCoreScene), nameof(GameCoreScene.OnBeforeEntityRemoved), expectedType: null, isStatic: false, errors);
+        CheckProperty(typeof(GameCoreScene), nameof(GameCoreScene.GameServer), expectedType: null, errors);
+        CheckProperty(typeof(GameCoreScene), nameof(GameCoreScene.GameClient), expectedType: null, errors);
+        CheckProperty(typeof(IHostedGameSessionProvider), nameof(IHostedGameSessionProvider.HostedGameSession), expectedType: null, errors);
+        CheckMethod(typeof(IHostedGameSession), nameof(IHostedGameSession.SetJoinableType), errors);
+        CheckProperty(typeof(WorldSessionComponent), nameof(WorldSessionComponent.OwnedSession), expectedType: null, errors);
 
-        if (typeof(SceneSubsetObserverSessionComponent).GetMethod("OnPlayerBodyCreated", BindingFlags.Public | BindingFlags.Instance) is null)
+        TickManagementAdapter tickAdapter = new();
+        if (!tickAdapter.IsBound)
         {
-            errors.Add("Missing SceneSubsetObserverSessionComponent.OnPlayerBodyCreated.");
+            errors.Add($"Missing required field {TickManagementAdapter.TargetTypeName}.{TickManagementAdapter.PauseWhenInMenuFieldName} (bool).");
         }
 
+        // Required player control & replication observer contracts
+        CheckProperty(typeof(ControlPerPlayerData), nameof(ControlPerPlayerData.LastControlledEntity), expectedType: null, errors);
+        CheckMethod(typeof(SceneSubsetObserverSessionComponent), nameof(SceneSubsetObserverSessionComponent.OnPlayerBodyCreated), errors);
+        CheckProperty(typeof(ClientPlayersSessionComponent), nameof(ClientPlayersSessionComponent.LocalPlayerController), expectedType: null, errors);
+        CheckProperty(typeof(ClientPlayersSessionComponent), nameof(ClientPlayersSessionComponent.LocalPlayerIdentity), expectedType: null, errors);
+
+        // Optional / diagnostic contracts (warnings only until live hooks are attached)
         if (typeof(CharacterMovementInputHandlerComponent).GetMethod("UpdateMovement", BindingFlags.NonPublic | BindingFlags.Instance) is null)
         {
-            errors.Add("Missing CharacterMovementInputHandlerComponent.UpdateMovement.");
+            warnings.Add("Optional diagnostic target missing: CharacterMovementInputHandlerComponent.UpdateMovement.");
         }
 
         if (typeof(CharacterMovementControlComponent).GetMethod("RequestMovementChange", BindingFlags.Public | BindingFlags.Instance) is null)
         {
-            errors.Add("Missing CharacterMovementControlComponent.RequestMovementChange.");
+            warnings.Add("Optional diagnostic target missing: CharacterMovementControlComponent.RequestMovementChange.");
         }
 
-        CheckField(typeof(StatCountingPeerToPeerSession), "_impl", typeof(IPeerToPeerSession), isStatic: false, errors);
+        CheckField(typeof(StatCountingPeerToPeerSession), "_impl", typeof(IPeerToPeerSession), isStatic: false, warnings);
 
         Type? cockpitHandlerType = FindTypeInLoadedAssemblies("Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.CockpitInputHandlerComponent")
             ?? FindTypeInLoadedAssemblies("CockpitInputHandlerComponent");
         if (cockpitHandlerType is null)
         {
-            warnings.Add("CockpitInputHandlerComponent not yet loaded or moved.");
+            warnings.Add("Optional diagnostic target not loaded: CockpitInputHandlerComponent.");
         }
         else
         {
             FieldInfo? obsField = cockpitHandlerType.GetField("_observerChildTransform", BindingFlags.NonPublic | BindingFlags.Instance);
-            if (obsField is null)
+            if (obsField is null || !obsField.FieldType.Name.Contains("ChildTransformComponent", StringComparison.Ordinal))
             {
-                errors.Add("CockpitInputHandlerComponent._observerChildTransform field missing.");
-            }
-            else if (!obsField.FieldType.Name.Contains("ChildTransformComponent", StringComparison.Ordinal))
-            {
-                errors.Add($"CockpitInputHandlerComponent._observerChildTransform has unexpected type '{obsField.FieldType.FullName}'.");
+                warnings.Add("CockpitInputHandlerComponent._observerChildTransform has unexpected signature.");
             }
         }
 
         return new CompatibilityCheckResult(errors.Count == 0, detectedBuild, errors, warnings);
     }
 
-    private static void CheckField(Type type, string fieldName, Type expectedType, bool isStatic, List<string> errors)
+    private static void CheckField(Type type, string fieldName, Type? expectedType, bool isStatic, List<string> issues)
     {
         BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | (isStatic ? BindingFlags.Static : BindingFlags.Instance);
         FieldInfo? field = type.GetField(fieldName, flags);
         if (field is null)
         {
-            errors.Add($"Missing field {type.Name}.{fieldName}.");
+            issues.Add($"Missing field {type.Name}.{fieldName}.");
         }
-        else if (field.FieldType != expectedType)
+        else if (expectedType is not null && field.FieldType != expectedType)
         {
-            errors.Add($"Field {type.Name}.{fieldName} has type {field.FieldType.Name}, expected {expectedType.Name}.");
+            issues.Add($"Field {type.Name}.{fieldName} has type {field.FieldType.Name}, expected {expectedType.Name}.");
         }
     }
 
-    private static void CheckProperty(Type type, string propName, Type? expectedType, List<string> errors)
+    private static void CheckProperty(Type type, string propName, Type? expectedType, List<string> issues)
     {
         PropertyInfo? prop = type.GetProperty(propName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
         if (prop is null)
         {
-            errors.Add($"Missing property {type.Name}.{propName}.");
+            issues.Add($"Missing property {type.Name}.{propName}.");
         }
         else if (expectedType is not null && prop.PropertyType != expectedType)
         {
-            errors.Add($"Property {type.Name}.{propName} has type {prop.PropertyType.Name}, expected {expectedType.Name}.");
+            issues.Add($"Property {type.Name}.{propName} has type {prop.PropertyType.Name}, expected {expectedType.Name}.");
+        }
+    }
+
+    private static void CheckMethod(Type type, string methodName, List<string> issues)
+    {
+        MethodInfo? method = type.GetMethod(methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
+        if (method is null)
+        {
+            issues.Add($"Missing method {type.Name}.{methodName}.");
         }
     }
 
