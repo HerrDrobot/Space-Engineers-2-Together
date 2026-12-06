@@ -52,13 +52,19 @@ if (Test-Path $pdbPath) {
 $launcherContent = @"
 @echo off
 setlocal
-set "GAME_DIR=%~dp0..\.."
+for %%I in ("%~dp0..\..") do set "GAME_DIR=%%~fI"
+set "PLUGIN_DLL=%~dp0SE2Together.dll"
 if not exist "%GAME_DIR%\SpaceEngineers2.exe" (
     echo SpaceEngineers2.exe not found at "%GAME_DIR%".
     pause
     exit /b 1
 )
-start "" "%GAME_DIR%\SpaceEngineers2.exe" -plugins:Game2\Plugins\SE2Together\SE2Together.dll
+if not exist "%PLUGIN_DLL%" (
+    echo SE2Together.dll not found at "%PLUGIN_DLL%".
+    pause
+    exit /b 1
+)
+start "" /D "%GAME_DIR%" "%GAME_DIR%\SpaceEngineers2.exe" -plugins:"%PLUGIN_DLL%"
 "@
 Set-Content (Join-Path $payloadDir "Start-SE2Together.bat") $launcherContent -Encoding ASCII
 

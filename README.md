@@ -9,7 +9,7 @@ Eigenständige Koop-Mod für Space Engineers 2 (Ziel: Host + bis zu 3 Clients = 
 - **Konfiguration:** `together_config.json`
 - **Logdatei:** `SE2Together.log`
 - **Paketpräfix:** `SE2Together-`
-- **Kandidatenversion:** `0.1.0-alpha.2` (AssemblyVersion `0.1.0.2`)
+- **Kandidatenversion:** `0.1.0-alpha.3` (AssemblyVersion `0.1.0.3`)
 
 ## Paketstruktur & Startanweisung
 Das Stage-ZIP enthält bereits den Unterordner `SE2Together\`:

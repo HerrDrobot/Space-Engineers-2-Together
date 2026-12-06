@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
+using Keen.VRage.Core.Services.GameSessions;
+using Keen.VRage.DCS.Components;
 using SE2Together.Compatibility;
 using SE2Together.Core;
 using SE2Together.Diagnostics;
@@ -39,6 +42,9 @@ internal static class Program
         RunTest("CompatibilityGate_FailedBindingPreventsActivation", TestCompatibilityGate);
         RunTest("TickManagementAdapter_MutatesRealPauseWhenInMenuField", TestTickManagementAdapter);
         RunTest("SessionState_EndedTokenCannotBeRevivedOrFaulted", TestSessionStateTokenInvalidation);
+        RunTest("SessionState_LobbyReadyVsLocalPlayerReady_AndAbort", TestLobbyReadyVsLocalPlayerReady);
+        RunTest("Bridge_LateLobbyResultAfterEnd_NoSideEffects", TestLateLobbyResultAfterEnd);
+        RunTest("Bridge_OldEntityRemoval_DoesNotEndReplacingSessionB", TestOldEntityRemovalDoesNotEndB);
         RunTest("DistanceProbe_SequenceEntityOutOfOrderAndStaleGen", TestDistanceProbeCorrelation);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
@@ -72,8 +78,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.2", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.2", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.3", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.3", "Unexpected NumericAssemblyVersion");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
     }
 
@@ -107,7 +113,6 @@ internal static class Program
             Directory.CreateDirectory(legacyDir);
             Directory.CreateDirectory(currentDir);
 
-            // 1) Inactive legacy folder alone must NOT block Together.
             ConflictReport inactiveOnly = PluginConflictDetector.Detect(
                 host: null,
                 currentDir,
@@ -119,7 +124,6 @@ internal static class Program
             AssertTrue(inactiveOnly.InformationalNotes.Count > 0, "Expected informational note for inactive folder");
             AssertTrue(Directory.Exists(legacyDir), "Conflict detector must never delete legacy folder");
 
-            // 2) Legacy plugin requested AFTER Together in -plugins: must trigger active conflict.
             ConflictReport requestedAfter = PluginConflictDetector.Detect(
                 host: null,
                 currentDir,
@@ -190,23 +194,131 @@ internal static class Program
     {
         SessionStateTracker tracker = new();
 
-        // Exact sequence from audit: BeginSession(Client) -> EndSession(gen) -> TryFault(gen) -> TryAdvance(gen, Ready)
         long gen1 = tracker.BeginSession(SessionRole.Client);
         AssertTrue(tracker.EndSession(gen1), "First EndSession(gen1) must succeed");
         AssertTrue(!tracker.EndSession(gen1), "Double EndSession(gen1) must be idempotent/false");
         AssertTrue(!tracker.TryFault(gen1, "late callback"), "TryFault after EndSession must be rejected");
         AssertTrue(!tracker.TryAdvance(gen1, SessionLifecycleState.Ready), "TryAdvance(Ready) after EndSession must be rejected");
+        AssertTrue(!tracker.IsActiveSession(gen1), "Ended token must report IsActiveSession=false");
         AssertTrue(tracker.IncrementControlGeneration(gen1) == -1, "Control generation must not increment on ended session");
         AssertTrue(tracker.Snapshot.Lifecycle == SessionLifecycleState.Disconnected, "FinalLifecycle must remain Disconnected");
         AssertTrue(tracker.Snapshot.Role == SessionRole.None, "FinalRole must remain None");
 
-        // Stale callback after new session started
         long gen2 = tracker.BeginSession(SessionRole.Host);
         AssertTrue(gen2 > gen1, "SessionGeneration must be monotonic");
         AssertTrue(!tracker.TryFault(gen1, "stale"), "Old gen1 must not fault gen2");
         AssertTrue(tracker.TryAdvance(gen2, SessionLifecycleState.LoadingWorld), "gen2 must advance to LoadingWorld");
         AssertTrue(tracker.IncrementControlGeneration(gen2) > 0, "Active gen2 must increment control generation");
-        AssertTrue(tracker.TryAdvance(gen2, SessionLifecycleState.Ready), "gen2 must advance to Ready");
+    }
+
+    private static void TestLobbyReadyVsLocalPlayerReady()
+    {
+        SessionStateTracker tracker = new();
+        long gen1 = tracker.BeginSession(SessionRole.Client);
+
+        // Lobby ready before local player -> NOT Ready yet!
+        AssertTrue(tracker.TryMarkLobbyReady(gen1, out bool full1) && !full1, "Lobby alone must not mark Ready");
+        AssertTrue(tracker.Snapshot.Lifecycle == SessionLifecycleState.LobbyReady, $"Expected LobbyReady, got {tracker.Snapshot.Lifecycle}");
+        AssertTrue(!tracker.TryAdvance(gen1, SessionLifecycleState.Ready), "Direct TryAdvance(Ready) without LocalPlayerReady must fail");
+
+        // Local player appears later -> becomes Ready
+        AssertTrue(tracker.TryMarkLocalPlayerReady(gen1, out bool full2) && full2, "Local player after lobby must mark Ready");
+        AssertTrue(tracker.Snapshot.Lifecycle == SessionLifecycleState.Ready, $"Expected Ready, got {tracker.Snapshot.Lifecycle}");
+
+        // Control switch increments ControlGeneration
+        long cgBefore = tracker.Snapshot.ControlGeneration;
+        long cgAfter = tracker.IncrementControlGeneration(gen1);
+        AssertTrue(cgAfter == cgBefore + 1, "Control switch must increment ControlGeneration");
+
+        // Abort before player init -> late signals must not mutate ended session
+        long gen2 = tracker.BeginSession(SessionRole.Client);
+        AssertTrue(tracker.EndSession(gen2), "Aborting gen2 must succeed");
+        AssertTrue(!tracker.TryMarkLocalPlayerReady(gen2, out _), "Late LocalPlayerReady after abort must be rejected");
+        AssertTrue(!tracker.TryMarkLobbyReady(gen2, out _), "Late LobbyReady after abort must be rejected");
+        AssertTrue(tracker.Snapshot.Lifecycle == SessionLifecycleState.Disconnected, "Aborted session must remain Disconnected");
+    }
+
+    private static void TestLateLobbyResultAfterEnd()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "SE2Together_BridgeLate_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            TogetherConfig cfg = new();
+            using TogetherLogger logger = new(tempDir);
+            using NativeSessionBridge bridge = new(cfg, logger);
+
+            Entity entityA = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+            long genA = bridge.BeginManagedSessionForTest(entityA, SessionRole.Host);
+            bridge.RemoveManagedSessionEntityForTest(entityA);
+
+            AssertTrue(!bridge.CanApplySessionCallback(genA, entityA), "Ended session callback must be rejected");
+
+            IHostedGameSession proxy = DispatchProxy.Create<IHostedGameSession, RecordingHostedSessionProxy>();
+            RecordingHostedSessionProxy recorder = (RecordingHostedSessionProxy)(object)proxy;
+
+            bridge.OnHostedSessionReady(genA, entityA, proxy);
+
+            AssertTrue(recorder.Calls.Count == 0, $"Expected 0 lobby calls after EndSession, got {recorder.Calls.Count}");
+            AssertTrue(bridge.State.Snapshot.Lifecycle == SessionLifecycleState.Disconnected, "Lifecycle must remain Disconnected");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static void TestOldEntityRemovalDoesNotEndB()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "SE2Together_BridgeReplace_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            TogetherConfig cfg = new() { DisableAutoPauseInMultiplayer = true };
+            using TogetherLogger logger = new(tempDir);
+            using NativeSessionBridge bridge = new(cfg, logger);
+
+            TickManagementAdapter adapter = new();
+            object tickInstance = RuntimeHelpers.GetUninitializedObject(adapter.ComponentType!);
+            adapter.TrySetPauseWhenInMenu(tickInstance, true, out _);
+            bridge.RegisterTickManagementForTest(tickInstance);
+
+            Entity entityA = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+            Entity entityB = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+
+            long genA = bridge.BeginManagedSessionForTest(entityA, SessionRole.Host);
+            AssertTrue(adapter.TryGetPauseWhenInMenu(tickInstance, out bool pauseDuringA) && !pauseDuringA, "PauseWhenInMenu must be false during A");
+
+            long genB = bridge.BeginManagedSessionForTest(entityB, SessionRole.Client);
+            AssertTrue(genB > genA, "Session B must have newer generation");
+
+            // Removing old entity A must NOT end B or restore PauseWhenInMenu!
+            bridge.RemoveManagedSessionEntityForTest(entityA);
+            SessionSnapshot snapAfterARemoved = bridge.State.Snapshot;
+            AssertTrue(snapAfterARemoved.IsActive, "Session B must remain active when old entity A is removed");
+            AssertTrue(snapAfterARemoved.SessionGeneration == genB, "Active generation must remain genB");
+            AssertTrue(snapAfterARemoved.Role == SessionRole.Client, "Active role must remain Client");
+            AssertTrue(adapter.TryGetPauseWhenInMenu(tickInstance, out bool pauseAfterARemoved) && !pauseAfterARemoved,
+                "PauseWhenInMenu must remain false while B is active");
+
+            // Removing entity B must end B and restore PauseWhenInMenu!
+            bridge.RemoveManagedSessionEntityForTest(entityB);
+            SessionSnapshot snapAfterBRemoved = bridge.State.Snapshot;
+            AssertTrue(!snapAfterBRemoved.IsActive, "Session B must end when entity B is removed");
+            AssertTrue(snapAfterBRemoved.Lifecycle == SessionLifecycleState.Disconnected, "Lifecycle must be Disconnected after B removed");
+            AssertTrue(adapter.TryGetPauseWhenInMenu(tickInstance, out bool pauseAfterBRemoved) && pauseAfterBRemoved,
+                "PauseWhenInMenu must be restored to true when B ends");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 
     private static void TestDistanceProbeCorrelation()
@@ -217,29 +329,39 @@ internal static class Program
         long s1 = probes.RecordInputStart(1, 1, "Char_A", ControlContextKind.Character, timestampOverride: 1000);
         long s2 = probes.RecordInputStart(1, 1, "Char_A", ControlContextKind.Character, timestampOverride: 2000);
 
-        // Duplicate confirmation for s1 must NOT consume s2
         double? c1 = probes.MarkControlApplied(1, 1, "Char_A", s1, timestampOverride: 1500);
         double? c1Dup = probes.MarkControlApplied(1, 1, "Char_A", s1, timestampOverride: 1600);
         AssertTrue(c1.HasValue, "s1 control apply must succeed");
         AssertTrue(!c1Dup.HasValue, "Duplicate s1 control apply must be ignored");
 
-        // Out-of-order: s2 completes Pitch & Control & Yaw -> s1 is superseded and pruned
         double? p2 = probes.MarkCameraPitchApplied(1, 1, "Char_A", s2, timestampOverride: 2300);
         double? c2 = probes.MarkControlApplied(1, 1, "Char_A", s2, timestampOverride: 2400);
         double? y2 = probes.MarkCameraYawApplied(1, 1, "Char_A", s2, timestampOverride: 2500);
         AssertTrue(p2.HasValue && c2.HasValue && y2.HasValue, "s2 separate Pitch/Control/Yaw must all complete");
         AssertTrue(probes.OpenEntryCount == 0, $"Superseded s1 and completed s2 should be pruned, got {probes.OpenEntryCount}");
 
-        // Entity change / ControlGeneration change
         long s3 = probes.RecordInputStart(1, 2, "Cockpit_B", ControlContextKind.Cockpit, timestampOverride: 3000);
         AssertTrue(!probes.MarkControlApplied(1, 2, "Char_A", s3, timestampOverride: 3100).HasValue, "Wrong entity must not match");
         AssertTrue(probes.MarkControlApplied(1, 2, "Cockpit_B", s3, timestampOverride: 3200).HasValue, "Matching entity must succeed");
 
-        // Stale generation write after ClearForGeneration(2)
         probes.ClearForGeneration(2);
         AssertTrue(probes.RecordInputStart(1, 2, "Cockpit_B", ControlContextKind.Cockpit, timestampOverride: 4000) == -1,
             "Stale session generation input must be rejected");
         AssertTrue(!probes.MarkCameraPitchApplied(1, 2, "Cockpit_B", s3, timestampOverride: 4100).HasValue,
             "Stale session generation mark must be rejected");
+    }
+
+    public class RecordingHostedSessionProxy : DispatchProxy
+    {
+        public List<string> Calls { get; } = new();
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is not null)
+            {
+                Calls.Add(targetMethod.Name);
+            }
+            return null;
+        }
     }
 }

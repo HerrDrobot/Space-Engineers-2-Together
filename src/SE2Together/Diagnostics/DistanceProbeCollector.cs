@@ -31,8 +31,11 @@ public sealed record DistanceProbeSample(
 
 /// <summary>
 /// Bounded, sequence-, entity-, and generation-correlated diagnostic collector.
-/// Note: Live game hooks are not yet attached in 0.1.0-alpha.2; this collector provides
+/// Note: Live game hooks are not yet attached in 0.1.0-alpha.3; this collector provides
 /// the verified correlation engine for upcoming live distance probes.
+/// Hook contract for the 6-km live test: a newer Control confirmation must NOT discard an older
+/// still-pending Pitch/Yaw camera phase; live hooks must track phase-independent sequences or
+/// supersede only within the same completed phase.
 /// </summary>
 public sealed class DistanceProbeCollector
 {
