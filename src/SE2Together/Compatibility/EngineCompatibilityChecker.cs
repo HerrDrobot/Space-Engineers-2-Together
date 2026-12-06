@@ -36,7 +36,7 @@ public static class EngineCompatibilityChecker
         }
 
         CheckField(typeof(GameFeatureConfig), nameof(GameFeatureConfig.MultiplayerEnabled), typeof(bool), isStatic: true, errors);
-        CheckProperty(typeof(GameCoreConfigurationObjectBuilder), nameof(GameCoreConfigurationObjectBuilder.MaxPlayers), typeof(int), errors);
+        CheckField(typeof(GameCoreConfigurationObjectBuilder), nameof(GameCoreConfigurationObjectBuilder.MaxPlayers), typeof(int), isStatic: false, errors);
         CheckProperty(typeof(ControlPerPlayerData), nameof(ControlPerPlayerData.LastControlledEntity), expectedType: null, errors);
 
         if (typeof(SceneSubsetObserverSessionComponent).GetMethod("OnPlayerBodyCreated", BindingFlags.Public | BindingFlags.Instance) is null)

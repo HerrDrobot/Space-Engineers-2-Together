@@ -159,7 +159,7 @@ internal static class Program
         AssertTrue(firstDelay.HasValue && firstDelay.Value > 0, "First open input should be consumed");
 
         double? secondDelay = probes.MarkControlApplied(1, 1, timestampOverride: 2500);
-        AssertTrue(secondDelay.HasValue && Math.Abs(secondDelay.Value - firstDelay.Value) < 1e-6,
+        AssertTrue(secondDelay.HasValue && firstDelay.HasValue && Math.Abs(secondDelay.Value - firstDelay.Value) < 1e-6,
             "Second control apply should consume second open input, not double-count first");
 
         double? thirdDelay = probes.MarkControlApplied(1, 1, timestampOverride: 3000);

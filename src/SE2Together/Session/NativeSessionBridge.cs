@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
 using Keen.VRage.Core.EngineComponents;
@@ -18,6 +19,11 @@ namespace SE2Together.Session;
 /// </summary>
 public sealed class NativeSessionBridge : IDisposable
 {
+    private static readonly Type? TickManagementType =
+        Type.GetType("Keen.Game2.TickManagementComponent, SpaceEngineers2");
+    private static readonly PropertyInfo? PauseWhenInMenuProp =
+        TickManagementType?.GetProperty("PauseWhenInMenu", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
     private readonly TogetherConfig _config;
     private readonly TogetherLogger _logger;
     private readonly SessionStateTracker _sessionState;
@@ -52,7 +58,7 @@ public sealed class NativeSessionBridge : IDisposable
 
         lock (_gate)
         {
-            _coreScene = engineBuilder.SceneBuilder.UserObject;
+            _coreScene = engineBuilder.SceneBuilder.UserObject as Scene;
         }
 
         engineBuilder.EntityBuilder.OnEntityAllocatedCallback += OnCoreEntityAllocated;
@@ -67,17 +73,23 @@ public sealed class NativeSessionBridge : IDisposable
 
         try
         {
-            if (_config.DisableAutoPauseInMultiplayer)
+            if (_config.DisableAutoPauseInMultiplayer && TickManagementType is not null && PauseWhenInMenuProp is not null)
             {
-                TickManagementComponent? tickMgmt = entity.TryGet<TickManagementComponent>();
-                if (tickMgmt is not null && tickMgmt.PauseWhenInMenu)
+                foreach (Component comp in entity.Components)
                 {
-                    tickMgmt.PauseWhenInMenu = false;
-                    _logger.Info("[SessionBridge] Set TickManagementComponent.PauseWhenInMenu = false so ESC does not pause multiplayer.");
+                    if (TickManagementType.IsInstanceOfType(comp))
+                    {
+                        if (PauseWhenInMenuProp.GetValue(comp) is true)
+                        {
+                            PauseWhenInMenuProp.SetValue(comp, false);
+                            _logger.Info("[SessionBridge] Set TickManagementComponent.PauseWhenInMenu = false so ESC does not pause multiplayer.");
+                        }
+                        break;
+                    }
                 }
             }
 
-            string entityName = entity.DebugName ?? entity.Id.ToString();
+            string entityName = entity.DebugName ?? entity.GetHashCode().ToString();
             if (entity.TryGet<Keen.Game2.Game.RuntimeSystems.GameSessions.GameSessionHostComponent>() is not null)
             {
                 long gen = _sessionState.BeginSession(SessionRole.Host);
