@@ -55,6 +55,10 @@
       <HintPath>$(SE2GameDir)\VRage.UI.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="VRage.UI.Shared">
+      <HintPath>$(SE2GameDir)\VRage.UI.Shared.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="VRage.Multiplayer">
       <HintPath>$(SE2GameDir)\VRage.Multiplayer.dll</HintPath>
       <Private>false</Private>
