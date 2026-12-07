@@ -326,7 +326,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             });
         });
 
-        mainMenu.OnDisposing += () => _coordinator.InvalidateOpenMenu(menuGen);
+        mainMenu.OnDisposing += _ => _coordinator.InvalidateOpenMenu(menuGen);
     }
 
     private static void ApplyCheckResultToControls(
