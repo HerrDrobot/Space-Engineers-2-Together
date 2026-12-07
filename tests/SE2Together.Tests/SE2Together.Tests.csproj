@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\SE2Together\SE2Together.csproj" />
+    <ProjectReference Include="..\..\src\SE2Together.Distribution\SE2Together.Distribution.csproj" />
   </ItemGroup>
 
   <ItemGroup>

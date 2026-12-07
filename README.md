@@ -9,27 +9,26 @@ Eigenständige Koop-Mod für Space Engineers 2 (Ziel: Host + bis zu 3 Clients = 
 - **Konfiguration:** `together_config.json`
 - **Logdatei:** `SE2Together.log`
 - **Paketpräfix:** `SE2Together-`
-- **Kandidatenversion:** `0.1.0-alpha.3` (AssemblyVersion `0.1.0.3`)
+- **Kandidatenversion:** `0.1.0-alpha.4` (AssemblyVersion `0.1.0.4`, Kanal: `alpha`)
 
-## Paketstruktur & Startanweisung
-Das Stage-ZIP enthält bereits den Unterordner `SE2Together\`:
-- `SE2Together\SE2Together.dll`
-- `SE2Together\SE2Together.pdb`
-- `SE2Together\Start-SE2Together.bat`
+## Für Spieler / Mitspieler (Ohne Ordnerarbeit)
+1. **`SE2Together-Setup-0.1.0-alpha.4.exe`** öffnen.
+2. Automatisch erkannten Space-Engineers-2-Ordner (`Game2`) prüfen (oder bei Bedarf auswählen) und auf **Installieren** klicken.
+3. Über die neue Verknüpfung **„Space Engineers 2 Together“** (Desktop / Startmenü) starten und auf **Spielen** klicken.
 
-**Installation (nach Freigabe):**
-1. Das ZIP direkt nach `F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2\Plugins\` entpacken (nicht noch einmal in einen zusätzlichen `SE2Together`-Unterordner).
-2. Resultierender DLL-Pfad: `F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2\Plugins\SE2Together\SE2Together.dll`
-3. Ein vorhandener inaktiver Altordner `Game2\Plugins\SE2Coop4P` muss nicht gelöscht oder verschoben werden, solange er nicht über `-plugins:` geladen wird.
+Vorhandene Altmods (z. B. `SE2Coop4P`), Spielstände und Steam-Startoptionen bleiben unverändert.
 
-**Getrennter Teststart (ausschließlich SE2Together):**
-```text
-SpaceEngineers2.exe -plugins:Game2\Plugins\SE2Together\SE2Together.dll
-```
-Alternativ `Game2\Plugins\SE2Together\Start-SE2Together.bat` ausführen. Bestehende Steam-Startoptionen und alte Verknüpfungen bleiben unberührt.
+## Updatequelle
+Aktuell ist noch kein GitHub-Remote / Update-Repository eingerichtet (`updateRepository` ist leer).
+- Offline-Erstinstallation und Spielen funktionieren vollständig ohne Internet.
+- Online-Updates melden ehrlich „Updatequelle noch nicht eingerichtet“, bis ein eigenes Together-Repository konfiguriert wird.
 
-## Build & StageOnly-Kandidat
+## Build & StageOnly-Artefakte
 ```powershell
 .\scripts\Stage-Candidate.ps1
 ```
-Der Spielpfad kann über die Umgebungsvariable `SE2_GAME_DIR` oder `-p:SE2GameDir="..."` überschrieben werden (Standard: `F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2`).
+Erzeugt unter `artifacts\stage\`:
+- `SE2Together-0.1.0-alpha.4-stage.zip` (Updatepaket)
+- `SE2Together-Setup-0.1.0-alpha.4.exe` (eigenständige Setup-EXE mit eingebettetem Paket & Launcher)
+- `SE2Together.Launcher.exe` (eigenständiger Launcher)
+- `manifest.candidate.json` (Release- & Prüf-Manifest mit SHA-256-Hashes)

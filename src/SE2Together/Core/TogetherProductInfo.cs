@@ -19,8 +19,8 @@ public static class TogetherProductInfo
     public const string ProtocolId = "SE2TOGETHER_PROTO_V1";
     public const string ExpectedGameBuild = "4.0.0.3169";
 
-    public const string CandidateVersion = "0.1.0-alpha.3";
-    public const string NumericAssemblyVersion = "0.1.0.3";
+    public const string CandidateVersion = "0.1.0-alpha.4";
+    public const string NumericAssemblyVersion = "0.1.0.4";
 
     public static string GetInformationalVersion()
     {

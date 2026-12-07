@@ -1,14 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.DCS.Components;
 using SE2Together.Compatibility;
 using SE2Together.Core;
 using SE2Together.Diagnostics;
+using SE2Together.Distribution;
 using SE2Together.Plugin;
 using SE2Together.Session;
 
@@ -46,6 +53,11 @@ internal static class Program
         RunTest("Bridge_LateLobbyResultAfterEnd_NoSideEffects", TestLateLobbyResultAfterEnd);
         RunTest("Bridge_OldEntityRemoval_DoesNotEndReplacingSessionB", TestOldEntityRemovalDoesNotEndB);
         RunTest("DistanceProbe_SequenceEntityOutOfOrderAndStaleGen", TestDistanceProbeCorrelation);
+        RunTest("Distribution_SemVerAlpha9VsAlpha10AndChannels", TestSemVerAndChannels);
+        RunTest("Distribution_SteamLibraryDiscoveryAndValidation", TestSteamLibraryDiscovery);
+        RunTest("Distribution_OfflineInstallRepairUninstall_PreservesConfigAndLegacy", TestInstallRepairUninstall);
+        RunTest("Distribution_UpdaterChecksSourceOfflineHashTraversalAndLockedRollback", TestUpdaterAndRollback);
+        RunTest("Distribution_ExclusiveTogetherLaunchArgument", TestExclusiveLaunchArg);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -78,8 +90,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.3", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.3", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.4", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.4", "Unexpected NumericAssemblyVersion");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
     }
 
@@ -362,6 +374,234 @@ internal static class Program
                 Calls.Add(targetMethod.Name);
             }
             return null;
+        }
+    }
+
+    private static void TestSemVerAndChannels()
+    {
+        SemVerVersion a9 = SemVerVersion.Parse("0.1.0-alpha.9");
+        SemVerVersion a10 = SemVerVersion.Parse("0.1.0-alpha.10");
+        SemVerVersion stable = SemVerVersion.Parse("0.1.0");
+        AssertTrue(a9 < a10, "alpha.9 must be < alpha.10");
+        AssertTrue(a10 < stable, "alpha.10 must be < 0.1.0 stable");
+        AssertTrue(a10.Channel == UpdateChannel.Alpha, "alpha.10 must be Alpha channel");
+        AssertTrue(stable.Channel == UpdateChannel.Stable, "0.1.0 must be Stable channel");
+    }
+
+    private static void TestSteamLibraryDiscovery()
+    {
+        string tempSteam = Path.Combine(Path.GetTempPath(), "SE2Together_SteamTest_" + Guid.NewGuid().ToString("N"));
+        string lib2 = Path.Combine(tempSteam, "Lib2");
+        string game2 = Path.Combine(lib2, "steamapps", "common", "SpaceEngineers2", "Game2");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(tempSteam, "steamapps"));
+            Directory.CreateDirectory(game2);
+            File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "dummy");
+            File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dummy");
+
+            string vdf = "\"libraryfolders\"\n{\n  \"1\"\n  {\n    \"path\" \"" + lib2.Replace("\\", "\\\\") + "\"\n  }\n}";
+            File.WriteAllText(Path.Combine(tempSteam, "steamapps", "libraryfolders.vdf"), vdf);
+
+            IReadOnlyList<GameInstallationCandidate> found = SteamGameLocator.DiscoverInstallations(new[] { tempSteam });
+            bool matched = false;
+            foreach (GameInstallationCandidate c in found)
+            {
+                if (string.Equals(c.Game2Dir, Path.GetFullPath(game2), StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = true;
+                }
+            }
+            AssertTrue(matched, "Expected Steam library discovery to find temp Game2 directory");
+        }
+        finally
+        {
+            if (Directory.Exists(tempSteam)) Directory.Delete(tempSteam, recursive: true);
+        }
+    }
+
+    private static string CreateTestPackageZip(string path, Dictionary<string, string> entries)
+    {
+        if (File.Exists(path)) File.Delete(path);
+        using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach (KeyValuePair<string, string> kv in entries)
+        {
+            ZipArchiveEntry entry = zip.CreateEntry(kv.Key);
+            using StreamWriter writer = new(entry.Open());
+            writer.Write(kv.Value);
+        }
+        return PackageValidator.ComputeFileSha256(path);
+    }
+
+    private static void TestInstallRepairUninstall()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "SE2Together_InstTest_" + Guid.NewGuid().ToString("N"));
+        string game2 = Path.Combine(root, "Game2");
+        string launcher = Path.Combine(root, "Launcher");
+        string legacyDir = Path.Combine(game2, "Plugins", "SE2Coop4P");
+        string zipPath = Path.Combine(root, "pkg.zip");
+        try
+        {
+            Directory.CreateDirectory(game2);
+            Directory.CreateDirectory(legacyDir);
+            File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
+            File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
+            File.WriteAllText(Path.Combine(legacyDir, "SE2CoopMod.dll"), "legacy");
+
+            string configPath = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "together_config.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
+            File.WriteAllText(configPath, "{\"MaxPlayers\":3}");
+
+            string sha = CreateTestPackageZip(zipPath, new Dictionary<string, string>
+            {
+                ["SE2Together/SE2Together.dll"] = "dll-v4",
+                ["Launcher/SE2Together.Launcher.exe"] = "launcher-v4"
+            });
+
+            ReleaseManifest manifest = new()
+            {
+                Version = "0.1.0-alpha.4",
+                AssemblyVersion = "0.1.0.4",
+                Channel = "alpha",
+                PackageFileName = "pkg.zip",
+                PackageSizeBytes = new FileInfo(zipPath).Length,
+                PackageSha256 = sha
+            };
+
+            InstallOperationResult inst = TogetherInstaller.InstallOrUpdateFromZip(
+                zipPath, game2, launcher, manifest, createShortcuts: false);
+            AssertTrue(inst.Success, $"Install failed: {inst.Message}");
+            AssertTrue(File.Exists(Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll")), "SE2Together.dll missing");
+            AssertTrue(File.Exists(Path.Combine(launcher, "SE2Together.Launcher.exe")), "Launcher missing");
+            AssertTrue(File.ReadAllText(configPath).Contains("3"), "together_config.json must be preserved");
+            AssertTrue(File.Exists(Path.Combine(legacyDir, "SE2CoopMod.dll")), "Legacy SE2Coop4P must remain untouched");
+
+            // Repair
+            File.Delete(Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll"));
+            InstallOperationResult repair = TogetherInstaller.InstallOrUpdateFromZip(
+                zipPath, game2, launcher, manifest, createShortcuts: false);
+            AssertTrue(repair.Success, "Repair failed");
+            AssertTrue(File.Exists(Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll")), "Repair must restore DLL");
+
+            // Uninstall
+            InstallOperationResult uninst = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
+            AssertTrue(uninst.Success, "Uninstall failed");
+            AssertTrue(!File.Exists(Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll")), "SE2Together.dll must be removed");
+            AssertTrue(!Directory.Exists(launcher), "Launcher dir must be removed");
+            AssertTrue(File.Exists(configPath), "together_config.json must be preserved on uninstall");
+            AssertTrue(File.Exists(Path.Combine(legacyDir, "SE2CoopMod.dll")), "Legacy SE2Coop4P must remain untouched on uninstall");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void TestUpdaterAndRollback()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "SE2Together_UpdTest_" + Guid.NewGuid().ToString("N"));
+        string game2 = Path.Combine(root, "Game2");
+        string launcher = Path.Combine(root, "Launcher");
+        string zipV4 = Path.Combine(root, "v4.zip");
+        string badZip = Path.Combine(root, "bad.zip");
+        string manifestPath = Path.Combine(root, "manifest.json");
+        try
+        {
+            Directory.CreateDirectory(game2);
+            File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
+            File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
+
+            // 1) NotConfigured
+            UpdateCheckResult notCfg = TogetherUpdater.CheckForUpdatesAsync(null, "0.1.0-alpha.3", UpdateChannel.Alpha).GetAwaiter().GetResult();
+            AssertTrue(notCfg.Status == UpdateCheckStatus.NotConfigured, "Empty URL must return NotConfigured");
+
+            // 2) NetworkError (not UpToDate!)
+            using HttpClient failClient = new(new FailingHttpHandler());
+            UpdateCheckResult netErr = TogetherUpdater.CheckForUpdatesAsync("https://invalid.example.test/m.json", "0.1.0-alpha.3", UpdateChannel.Alpha, CancellationToken.None, failClient).GetAwaiter().GetResult();
+            AssertTrue(netErr.Status == UpdateCheckStatus.NetworkError, "Network error must not return UpToDate");
+
+            // 3) Valid update from alpha.3 -> alpha.4 via local file:// manifest
+            string sha4 = CreateTestPackageZip(zipV4, new Dictionary<string, string>
+            {
+                ["SE2Together/SE2Together.dll"] = "dll-v4-content"
+            });
+            ReleaseManifest m4 = new()
+            {
+                Version = "0.1.0-alpha.4",
+                AssemblyVersion = "0.1.0.4",
+                Channel = "alpha",
+                PackageFileName = "v4.zip",
+                DownloadUrl = new Uri(zipV4).AbsoluteUri,
+                PackageSizeBytes = new FileInfo(zipV4).Length,
+                PackageSha256 = sha4
+            };
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m4, ReleaseManifest.JsonOptions));
+
+            UpdateCheckResult avail = TogetherUpdater.CheckForUpdatesAsync(manifestPath, "0.1.0-alpha.3", UpdateChannel.Alpha).GetAwaiter().GetResult();
+            AssertTrue(avail.Status == UpdateCheckStatus.UpdateAvailable, $"Expected UpdateAvailable, got {avail.Status}");
+
+            // Channel mismatch (Stable checking Alpha manifest)
+            UpdateCheckResult chanMismatch = TogetherUpdater.CheckForUpdatesAsync(manifestPath, "0.1.0", UpdateChannel.Stable).GetAwaiter().GetResult();
+            AssertTrue(chanMismatch.Status == UpdateCheckStatus.ChannelMismatch, "Channel mismatch must be rejected");
+
+            // Downgrade protection (alpha.5 checking alpha.4)
+            UpdateCheckResult noDowngrade = TogetherUpdater.CheckForUpdatesAsync(manifestPath, "0.1.0-alpha.5", UpdateChannel.Alpha).GetAwaiter().GetResult();
+            AssertTrue(noDowngrade.Status == UpdateCheckStatus.UpToDate, "Older manifest must not trigger downgrade");
+
+            // Download & verify
+            UpdateDownloadResult dl = TogetherUpdater.DownloadAndVerifyPackageAsync(m4).GetAwaiter().GetResult();
+            AssertTrue(dl.Success && dl.StagedZipPath is not null, $"Download/verify failed: {dl.Message}");
+
+            // Bad hash rejected
+            ReleaseManifest badHashManifest = new()
+            {
+                Version = "0.1.0-alpha.4",
+                Channel = "alpha",
+                PackageSizeBytes = m4.PackageSizeBytes,
+                PackageSha256 = new string('0', 64),
+                DownloadUrl = m4.DownloadUrl
+            };
+            UpdateDownloadResult dlBadHash = TogetherUpdater.DownloadAndVerifyPackageAsync(badHashManifest).GetAwaiter().GetResult();
+            AssertTrue(!dlBadHash.Success, "Mismatched SHA256 must be rejected");
+
+            // Path traversal rejected
+            CreateTestPackageZip(badZip, new Dictionary<string, string>
+            {
+                ["SE2Together/SE2Together.dll"] = "ok",
+                ["../evil.txt"] = "bad"
+            });
+            PackageValidationResult travCheck = PackageValidator.ValidateZipFile(badZip);
+            AssertTrue(!travCheck.IsValid, "Path traversal entry must be rejected");
+
+            // Locked file rollback
+            InstallOperationResult initial = TogetherInstaller.InstallOrUpdateFromZip(zipV4, game2, launcher, m4, createShortcuts: false);
+            AssertTrue(initial.Success, "Initial install failed");
+            string targetDll = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll");
+            using (FileStream lockStream = new(targetDll, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                InstallOperationResult lockedFail = TogetherInstaller.InstallOrUpdateFromZip(zipV4, game2, launcher, m4, createShortcuts: false);
+                AssertTrue(!lockedFail.Success, "Locked target DLL must fail cleanly");
+            }
+            AssertTrue(File.ReadAllText(targetDll) == "dll-v4-content", "Rollback must preserve intact original DLL");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void TestExclusiveLaunchArg()
+    {
+        string arg = GameLauncherService.BuildExclusivePluginArgument(@"C:\Games\SE2\Game2");
+        AssertTrue(arg == "-plugins:\"C:\\Games\\SE2\\Game2\\Plugins\\SE2Together\\SE2Together.dll\"", $"Unexpected launch arg: {arg}");
+        AssertTrue(!arg.Contains("SE2Coop", StringComparison.OrdinalIgnoreCase), "Launch arg must never reference legacy mod");
+    }
+
+    private sealed class FailingHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            throw new HttpRequestException("Simulated offline error", null, HttpStatusCode.ServiceUnavailable);
         }
     }
 }

@@ -6,3 +6,5 @@ artifacts/
 .vs/
 together_config.json
 SE2Together.log
+src/SE2Together.Setup/Payload.zip
+src/SE2Together.Setup/Payload.manifest.json
