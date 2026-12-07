@@ -31,21 +31,25 @@ public sealed record UpdateDownloadResult(
     ReleaseManifest? Manifest);
 
 /// <summary>
-/// Out-of-tick update checker and downloader with strict SemVer, channel, timeout, and hash checks.
+/// Out-of-tick update checker and downloader with strict SemVer, channel, inactivity timeout, and hash checks.
 /// </summary>
 public static class TogetherUpdater
 {
     private static readonly HttpClient SharedHttpClient = new()
     {
-        Timeout = TimeSpan.FromSeconds(15)
+        Timeout = Timeout.InfiniteTimeSpan
     };
+
+    public static TimeSpan DefaultRequestTimeout { get; } = TimeSpan.FromSeconds(15);
+    public static TimeSpan DefaultInactivityTimeout { get; } = TimeSpan.FromSeconds(15);
 
     public static async Task<UpdateCheckResult> CheckForUpdatesAsync(
         string? manifestUrl,
         string installedVersion,
         UpdateChannel activeChannel,
         CancellationToken cancellationToken = default,
-        HttpClient? httpClientOverride = null)
+        HttpClient? httpClientOverride = null,
+        TimeSpan? timeoutOverride = null)
     {
         if (string.IsNullOrWhiteSpace(manifestUrl))
         {
@@ -67,23 +71,27 @@ public static class TogetherUpdater
                 null);
         }
 
+        TimeSpan timeout = timeoutOverride ?? DefaultRequestTimeout;
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+
         string json;
         try
         {
             if (Uri.TryCreate(manifestUrl, UriKind.Absolute, out Uri? uri) && uri.IsFile)
             {
-                json = await File.ReadAllTextAsync(uri.LocalPath, cancellationToken).ConfigureAwait(false);
+                json = await File.ReadAllTextAsync(uri.LocalPath, timeoutCts.Token).ConfigureAwait(false);
             }
             else if (File.Exists(manifestUrl))
             {
-                json = await File.ReadAllTextAsync(manifestUrl, cancellationToken).ConfigureAwait(false);
+                json = await File.ReadAllTextAsync(manifestUrl, timeoutCts.Token).ConfigureAwait(false);
             }
             else
             {
                 HttpClient client = httpClientOverride ?? SharedHttpClient;
-                using HttpResponseMessage resp = await client.GetAsync(manifestUrl, cancellationToken).ConfigureAwait(false);
+                using HttpResponseMessage resp = await client.GetAsync(manifestUrl, timeoutCts.Token).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
-                json = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                json = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -164,9 +172,11 @@ public static class TogetherUpdater
     public static async Task<UpdateDownloadResult> DownloadAndVerifyPackageAsync(
         ReleaseManifest manifest,
         CancellationToken cancellationToken = default,
-        HttpClient? httpClientOverride = null)
+        HttpClient? httpClientOverride = null,
+        TimeSpan? inactivityTimeoutOverride = null,
+        string? installedGameBuild = null)
     {
-        if (!manifest.IsValid(out string err))
+        if (!manifest.IsValid(out string err, installedGameBuild))
         {
             return new UpdateDownloadResult(false, err, null, null);
         }
@@ -176,6 +186,7 @@ public static class TogetherUpdater
             return new UpdateDownloadResult(false, "Downloadadresse im Manifest fehlt.", null, null);
         }
 
+        TimeSpan inactivityTimeout = inactivityTimeoutOverride ?? DefaultInactivityTimeout;
         string tempZip = Path.Combine(Path.GetTempPath(), $"SE2Together_Update_{Guid.NewGuid():N}.zip");
         try
         {
@@ -190,14 +201,33 @@ public static class TogetherUpdater
             else
             {
                 HttpClient client = httpClientOverride ?? SharedHttpClient;
-                using HttpResponseMessage resp = await client.GetAsync(manifest.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                using CancellationTokenSource headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                headerCts.CancelAfter(inactivityTimeout);
+
+                using HttpResponseMessage resp = await client.GetAsync(
+                    manifest.DownloadUrl,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    headerCts.Token).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
-                await using Stream src = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+
+                await using Stream src = await resp.Content.ReadAsStreamAsync(headerCts.Token).ConfigureAwait(false);
                 await using FileStream dst = File.Create(tempZip);
-                await src.CopyToAsync(dst, cancellationToken).ConfigureAwait(false);
+
+                byte[] buffer = new byte[64 * 1024];
+                while (true)
+                {
+                    using CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    readCts.CancelAfter(inactivityTimeout);
+                    int read = await src.ReadAsync(buffer.AsMemory(0, buffer.Length), readCts.Token).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+                    await dst.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                }
             }
 
-            PackageValidationResult check = PackageValidator.ValidateZipFile(tempZip, manifest);
+            PackageValidationResult check = PackageValidator.ValidateZipFile(tempZip, manifest, installedGameBuild);
             if (!check.IsValid)
             {
                 TryDeleteFile(tempZip);
@@ -205,6 +235,11 @@ public static class TogetherUpdater
             }
 
             return new UpdateDownloadResult(true, $"Paket {manifest.Version} heruntergeladen und geprüft.", tempZip, manifest);
+        }
+        catch (OperationCanceledException)
+        {
+            TryDeleteFile(tempZip);
+            return new UpdateDownloadResult(false, "Download abgebrochen oder Zeitüberschreitung (keine Daten empfangen).", null, null);
         }
         catch (Exception ex)
         {

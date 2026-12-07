@@ -67,6 +67,12 @@ public static class ExternalUpdateHelper
 {
     public const string ApplyUpdateFlag = "--apply-update";
 
+    public static string GetDefaultUpdaterLogPath()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "SE2Together", "updater.log");
+    }
+
     public static bool TrySpawnExternalApply(
         string launcherExePath,
         int waitForPid,
@@ -107,11 +113,16 @@ public static class ExternalUpdateHelper
         return Process.Start(psi) is not null;
     }
 
-    public static int RunApplyUpdateWorker(string[] args)
+    public static int RunApplyUpdateWorker(
+        string[] args,
+        int waitTimeoutMs = 30000,
+        string? logPathOverride = null)
     {
+        string logPath = logPathOverride ?? GetDefaultUpdaterLogPath();
         // Expected: --apply-update <pid> <zipPath> <game2Dir> <launcherDir> <manifestPath> <restartTarget>
         if (args.Length < 7)
         {
+            WriteUpdaterLog(logPath, "ERROR: Zu wenige Argumente für --apply-update.");
             return 2;
         }
 
@@ -122,30 +133,61 @@ public static class ExternalUpdateHelper
         string manifestPath = args[5];
         string restartTarget = args[6];
 
+        WriteUpdaterLog(logPath, $"Start --apply-update: WaitPid={waitPid}, Game2={game2Dir}, Restart={restartTarget}");
+
         if (waitPid > 0)
         {
             try
             {
                 using Process proc = Process.GetProcessById(waitPid);
-                proc.WaitForExit(30000);
+                if (!proc.WaitForExit(waitTimeoutMs))
+                {
+                    WriteUpdaterLog(logPath, $"ABORT: Prozess {waitPid} hat sich nicht innerhalb von {waitTimeoutMs} ms beendet.");
+                    return 3;
+                }
             }
-            catch
+            catch (ArgumentException)
             {
-                // Process already exited.
+                // Process already exited before WaitForExit.
+            }
+            catch (Exception ex)
+            {
+                WriteUpdaterLog(logPath, $"ABORT: Fehler beim Warten auf Prozess {waitPid}: {ex.Message}");
+                return 3;
             }
         }
 
-        // Brief grace delay for Windows file handle release after process exit.
-        System.Threading.Thread.Sleep(500);
-
-        ReleaseManifest? manifest = null;
-        if (File.Exists(manifestPath))
+        // Also ensure no SE2Together.Launcher process from launcherDir is still running.
+        if (!WaitForDirectoryProcessesToExit("SE2Together.Launcher", launcherDir, waitTimeoutMs))
         {
-            try
-            {
-                manifest = JsonSerializer.Deserialize<ReleaseManifest>(File.ReadAllText(manifestPath), ReleaseManifest.JsonOptions);
-            }
-            catch { }
+            WriteUpdaterLog(logPath, $"ABORT: SE2Together.Launcher in '{launcherDir}' läuft noch.");
+            return 4;
+        }
+
+        // Brief grace delay for Windows file handle release after process exit.
+        System.Threading.Thread.Sleep(300);
+
+        if (!File.Exists(manifestPath))
+        {
+            WriteUpdaterLog(logPath, $"ABORT: Manifestdatei '{manifestPath}' fehlt.");
+            return 5;
+        }
+
+        ReleaseManifest? manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<ReleaseManifest>(File.ReadAllText(manifestPath), ReleaseManifest.JsonOptions);
+        }
+        catch (Exception ex)
+        {
+            WriteUpdaterLog(logPath, $"ABORT: Manifest konnte nicht gelesen werden: {ex.Message}");
+            return 5;
+        }
+
+        if (manifest is null || !manifest.IsValid(out string manifestErr))
+        {
+            WriteUpdaterLog(logPath, $"ABORT: Ungültiges Manifest: {manifestErr}");
+            return 5;
         }
 
         InstallOperationResult result = TogetherInstaller.InstallOrUpdateFromZip(
@@ -156,33 +198,115 @@ public static class ExternalUpdateHelper
             createShortcuts: true,
             allowSelfLauncherOverwrite: true);
 
-        try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
-        try { if (File.Exists(manifestPath)) File.Delete(manifestPath); } catch { }
-
         if (!result.Success)
         {
+            WriteUpdaterLog(logPath, $"INSTALL FAILED: {result.Message}");
             return 1;
         }
 
+        // Clean up temporary staged files only after confirmed install success
+        try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+        try { if (File.Exists(manifestPath)) File.Delete(manifestPath); } catch { }
+
         if (string.Equals(restartTarget, "game", StringComparison.OrdinalIgnoreCase))
         {
-            GameLauncherService.LaunchGame(game2Dir);
+            LaunchGameResult launch = GameLauncherService.LaunchGame(game2Dir);
+            if (!launch.Success)
+            {
+                WriteUpdaterLog(logPath, $"RESTART FAILED (game): {launch.Message}");
+                return 6;
+            }
+            WriteUpdaterLog(logPath, $"SUCCESS: Update {manifest.Version} installiert und Spiel neu gestartet (PID={launch.ProcessId}).");
         }
         else if (string.Equals(restartTarget, "launcher", StringComparison.OrdinalIgnoreCase))
         {
             string launcherExe = Path.Combine(launcherDir, "SE2Together.Launcher.exe");
-            if (File.Exists(launcherExe))
+            if (!File.Exists(launcherExe))
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = launcherExe,
-                    WorkingDirectory = launcherDir,
-                    UseShellExecute = false
-                });
+                WriteUpdaterLog(logPath, $"RESTART FAILED (launcher): '{launcherExe}' fehlt.");
+                return 6;
             }
+
+            Process? restarted = Process.Start(new ProcessStartInfo
+            {
+                FileName = launcherExe,
+                WorkingDirectory = launcherDir,
+                UseShellExecute = false
+            });
+            if (restarted is null)
+            {
+                WriteUpdaterLog(logPath, "RESTART FAILED (launcher): Prozess konnte nicht gestartet werden.");
+                return 6;
+            }
+            WriteUpdaterLog(logPath, $"SUCCESS: Update {manifest.Version} installiert und Launcher neu gestartet (PID={restarted.Id}).");
+        }
+        else
+        {
+            WriteUpdaterLog(logPath, $"SUCCESS: Update {manifest.Version} installiert (ohne Neustart).");
         }
 
         return 0;
+    }
+
+    private static bool WaitForDirectoryProcessesToExit(string processName, string directory, int timeoutMs)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return true;
+        }
+
+        string fullDir = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar);
+        int currentPid = Environment.ProcessId;
+
+        foreach (Process proc in Process.GetProcessesByName(processName))
+        {
+            try
+            {
+                if (proc.Id == currentPid)
+                {
+                    continue;
+                }
+
+                string? exe = proc.MainModule?.FileName;
+                string? procDir = string.IsNullOrEmpty(exe)
+                    ? null
+                    : Path.GetDirectoryName(exe)?.TrimEnd(Path.DirectorySeparatorChar);
+
+                if (string.Equals(procDir, fullDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!proc.WaitForExit(timeoutMs))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible or already exited process.
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+        return true;
+    }
+
+    private static void WriteUpdaterLog(string logPath, string line)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(logPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            File.AppendAllText(logPath, $"{DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm:ss.fff} {line}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Never throw from updater logger.
+        }
     }
 
     private static string Quote(string value) => $"\"{value.TrimEnd('\\')}\"";

@@ -233,6 +233,13 @@ public sealed class LauncherForm : Form
         LaunchGameResult res = GameLauncherService.LaunchGame(_game2Dir);
         _updateStatusLabel.ForeColor = res.Success ? Color.LightGreen : Color.LightCoral;
         _updateStatusLabel.Text = res.Message;
+
+        // Close Launcher cleanly once Space Engineers 2 has started so SE2Together.Launcher.exe
+        // does not hold a file lock during later in-game updates.
+        if (res.Success)
+        {
+            Close();
+        }
     }
 
     private async void OnUpdateClicked(object? sender, EventArgs e)

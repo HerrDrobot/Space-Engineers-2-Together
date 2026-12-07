@@ -13,11 +13,12 @@ namespace SE2Together.Distribution;
 public sealed record InstallOperationResult(
     bool Success,
     string Message,
-    LocalInstallRecord? Record);
+    LocalInstallRecord? Record,
+    string? RetainedBackupPath = null);
 
 /// <summary>
-/// Transactional installer, repairer, and uninstaller for Space Engineers 2 Together.
-/// Preserves together_config.json, game saves, and any inactive legacy mods (SE2Coop4P).
+/// Transactional installer, repairer, and root-bound uninstaller for Space Engineers 2 Together.
+/// Preserves together_config.json, game saves, foreign files, and inactive legacy mods (SE2Coop4P).
 /// </summary>
 public static class TogetherInstaller
 {
@@ -51,6 +52,34 @@ public static class TogetherInstaller
         {
             return null;
         }
+    }
+
+    public static bool TryResolveSafeChildPath(string rootDir, string relativePath, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(relativePath))
+        {
+            return false;
+        }
+
+        if (Path.IsPathRooted(relativePath) ||
+            relativePath.Contains("..", StringComparison.Ordinal) ||
+            relativePath.Contains(':'))
+        {
+            return false;
+        }
+
+        string normalizedRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string candidate = Path.GetFullPath(Path.Combine(normalizedRoot, relativePath));
+
+        if (!candidate.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        fullPath = candidate;
+        return true;
     }
 
     public static bool IsGameRunningForDirectory(string game2Dir)
@@ -93,12 +122,12 @@ public static class TogetherInstaller
         string zipPath,
         string game2Dir,
         string launcherDir,
-        ReleaseManifest? manifest = null,
-        string? installedVersionOverride = null,
-        string? channelOverride = null,
+        ReleaseManifest manifest,
         string? updateManifestUrl = null,
         bool createShortcuts = true,
-        bool allowSelfLauncherOverwrite = true)
+        bool allowSelfLauncherOverwrite = true,
+        Action<int>? onFileSwappedTestHook = null,
+        Action<string>? onRollbackTargetTestHook = null)
     {
         if (!SteamGameLocator.TryValidateGame2Directory(game2Dir, "Zielprüfung", out GameInstallationCandidate? game) || game is null)
         {
@@ -110,7 +139,7 @@ public static class TogetherInstaller
             return new InstallOperationResult(false, "Space Engineers 2 läuft noch. Bitte zuerst das Spiel schließen.", null);
         }
 
-        PackageValidationResult validation = PackageValidator.ValidateZipFile(zipPath, manifest);
+        PackageValidationResult validation = PackageValidator.ValidateZipFile(zipPath, manifest, game.GameBuildVersion);
         if (!validation.IsValid)
         {
             return new InstallOperationResult(false, $"Paketprüfung fehlgeschlagen: {validation.Error}", null);
@@ -134,41 +163,48 @@ public static class TogetherInstaller
                 return new InstallOperationResult(false, "Ein anderer Installations- oder Updatevorgang läuft bereits.", null);
             }
 
-            string pluginDir = GetPluginDirectory(game2Dir);
+            string pluginDir = GetPluginDirectory(game.Game2Dir);
+            string recordPath = Path.Combine(pluginDir, InstallRecordFileName);
             string tempExtractDir = Path.Combine(Path.GetTempPath(), "SE2Together_Stage_" + Guid.NewGuid().ToString("N"));
-            string backupPluginDir = Path.Combine(Path.GetTempPath(), "SE2Together_BackupPlugin_" + Guid.NewGuid().ToString("N"));
-            string backupLauncherDir = Path.Combine(Path.GetTempPath(), "SE2Together_BackupLauncher_" + Guid.NewGuid().ToString("N"));
+            string backupRootDir = Path.Combine(Path.GetTempPath(), "SE2Together_Backup_" + Guid.NewGuid().ToString("N"));
 
-            List<string> replacedFiles = new();
+            List<string> createdTargets = new();
             List<(string Target, string Backup)> backups = new();
+            int swapCount = 0;
 
             try
             {
                 Directory.CreateDirectory(tempExtractDir);
+                Directory.CreateDirectory(backupRootDir);
                 ZipFile.ExtractToDirectory(zipPath, tempExtractDir, overwriteFiles: true);
 
                 string stagedPluginDir = Path.Combine(tempExtractDir, "SE2Together");
                 string stagedLauncherDir = Path.Combine(tempExtractDir, "Launcher");
 
                 Directory.CreateDirectory(pluginDir);
-                List<string> ownedPluginFiles = new();
+                LocalInstallRecord? existing = TryLoadInstallRecord(game.Game2Dir);
 
-                // Transactionally swap plugin files while preserving together_config.json.
+                // Plan new owned files
+                List<string> newOwnedPluginFiles = new();
+                List<(string Src, string Dst, string BackupKey)> plannedSwaps = new();
+
                 foreach (string srcFile in Directory.GetFiles(stagedPluginDir, "*", SearchOption.AllDirectories))
                 {
                     string rel = Path.GetRelativePath(stagedPluginDir, srcFile);
-                    if (string.Equals(rel, ConfigFileName, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(rel, ConfigFileName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(rel, InstallRecordFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
-
-                    string dstFile = Path.Combine(pluginDir, rel);
-                    SwapFileWithBackup(srcFile, dstFile, backupPluginDir, rel, backups, replacedFiles);
-                    ownedPluginFiles.Add(rel);
+                    if (!TryResolveSafeChildPath(pluginDir, rel, out string dstFile))
+                    {
+                        throw new InvalidOperationException($"Ungültiger Plugin-Zielpfad: '{rel}'.");
+                    }
+                    plannedSwaps.Add((srcFile, dstFile, Path.Combine("plugin", rel)));
+                    newOwnedPluginFiles.Add(rel);
                 }
 
-                // Transactionally swap launcher files if present in package and allowed.
-                string launcherExePath = Path.Combine(launcherDir, "SE2Together.Launcher.exe");
+                List<string> newOwnedLauncherFiles = new();
                 if (Directory.Exists(stagedLauncherDir))
                 {
                     if (!allowSelfLauncherOverwrite)
@@ -180,54 +216,132 @@ public static class TogetherInstaller
                     foreach (string srcFile in Directory.GetFiles(stagedLauncherDir, "*", SearchOption.AllDirectories))
                     {
                         string rel = Path.GetRelativePath(stagedLauncherDir, srcFile);
-                        string dstFile = Path.Combine(launcherDir, rel);
-                        SwapFileWithBackup(srcFile, dstFile, backupLauncherDir, rel, backups, replacedFiles);
+                        if (!TryResolveSafeChildPath(launcherDir, rel, out string dstFile))
+                        {
+                            throw new InvalidOperationException($"Ungültiger Launcher-Zielpfad: '{rel}'.");
+                        }
+                        plannedSwaps.Add((srcFile, dstFile, Path.Combine("launcher", rel)));
+                        newOwnedLauncherFiles.Add(rel);
+                    }
+                }
+                else if (existing?.OwnedLauncherFiles is { Count: > 0 })
+                {
+                    newOwnedLauncherFiles.AddRange(existing.OwnedLauncherFiles);
+                }
+
+                // Determine obsolete owned files to remove transactionally
+                List<(string Target, string BackupKey)> plannedRemovals = new();
+                if (existing is not null)
+                {
+                    HashSet<string> newPluginSet = new(newOwnedPluginFiles, StringComparer.OrdinalIgnoreCase);
+                    foreach (string oldRel in existing.OwnedPluginFiles)
+                    {
+                        if (!newPluginSet.Contains(oldRel) &&
+                            !string.Equals(oldRel, ConfigFileName, StringComparison.OrdinalIgnoreCase) &&
+                            TryResolveSafeChildPath(pluginDir, oldRel, out string oldFull) &&
+                            File.Exists(oldFull))
+                        {
+                            plannedRemovals.Add((oldFull, Path.Combine("removed_plugin", oldRel)));
+                        }
+                    }
+
+                    if (Directory.Exists(stagedLauncherDir))
+                    {
+                        HashSet<string> newLauncherSet = new(newOwnedLauncherFiles, StringComparer.OrdinalIgnoreCase);
+                        foreach (string oldRel in existing.OwnedLauncherFiles)
+                        {
+                            if (!newLauncherSet.Contains(oldRel) &&
+                                TryResolveSafeChildPath(launcherDir, oldRel, out string oldFull) &&
+                                File.Exists(oldFull))
+                            {
+                                plannedRemovals.Add((oldFull, Path.Combine("removed_launcher", oldRel)));
+                            }
+                        }
                     }
                 }
 
-                string version = manifest?.Version ?? installedVersionOverride ?? "0.1.0-alpha.4";
-                string asmVersion = manifest?.AssemblyVersion ?? "0.1.0.4";
-                string channel = manifest?.Channel ?? channelOverride ?? (SemVerVersion.TryParse(version, out SemVerVersion sv) && sv.IsPreRelease ? "alpha" : "stable");
+                // Back up existing together_install.json first as part of the same transaction
+                if (File.Exists(recordPath))
+                {
+                    string recordBackup = Path.Combine(backupRootDir, InstallRecordFileName);
+                    File.Copy(recordPath, recordBackup, overwrite: true);
+                    backups.Add((recordPath, recordBackup));
+                }
 
-                LocalInstallRecord? existing = TryLoadInstallRecord(game2Dir);
+                // Execute planned swaps
+                foreach ((string src, string dst, string backupKey) in plannedSwaps)
+                {
+                    SwapFileWithBackup(src, dst, backupRootDir, backupKey, backups, createdTargets);
+                    swapCount++;
+                    onFileSwappedTestHook?.Invoke(swapCount);
+                }
+
+                // Execute planned removals of obsolete owned files
+                foreach ((string target, string backupKey) in plannedRemovals)
+                {
+                    string backupFile = Path.Combine(backupRootDir, backupKey);
+                    string? backupParent = Path.GetDirectoryName(backupFile);
+                    if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
+                    File.Copy(target, backupFile, overwrite: true);
+                    backups.Add((target, backupFile));
+                    File.Delete(target);
+                }
+
+                // Atomically write together_install.json on the same volume
+                string launcherExePath = Path.Combine(launcherDir, "SE2Together.Launcher.exe");
                 string resolvedManifestUrl = updateManifestUrl ?? existing?.UpdateManifestUrl ?? string.Empty;
 
                 LocalInstallRecord record = new()
                 {
                     ProductName = ReleaseManifest.ExpectedProductName,
                     ProductId = ReleaseManifest.ExpectedProductId,
-                    InstalledVersion = version,
-                    AssemblyVersion = asmVersion,
-                    Channel = channel,
+                    InstalledVersion = manifest.Version,
+                    AssemblyVersion = manifest.AssemblyVersion,
+                    Channel = manifest.Channel,
                     Game2Dir = game.Game2Dir,
                     PluginDir = pluginDir,
                     LauncherDir = launcherDir,
                     LauncherExePath = File.Exists(launcherExePath) ? launcherExePath : (existing?.LauncherExePath ?? string.Empty),
                     UpdateManifestUrl = resolvedManifestUrl,
-                    OwnedPluginFiles = ownedPluginFiles,
+                    OwnedPluginFiles = newOwnedPluginFiles,
+                    OwnedLauncherFiles = newOwnedLauncherFiles,
                     InstalledAtUtc = DateTimeOffset.UtcNow
                 };
 
-                string recordPath = Path.Combine(pluginDir, InstallRecordFileName);
-                File.WriteAllText(recordPath, JsonSerializer.Serialize(record, ReleaseManifest.JsonOptions));
+                string tempRecordPath = Path.Combine(pluginDir, $".{InstallRecordFileName}.{Guid.NewGuid():N}.tmp");
+                File.WriteAllText(tempRecordPath, JsonSerializer.Serialize(record, ReleaseManifest.JsonOptions));
+                if (!File.Exists(recordPath))
+                {
+                    createdTargets.Add(recordPath);
+                }
+                File.Move(tempRecordPath, recordPath, overwrite: true);
 
                 if (createShortcuts && OperatingSystem.IsWindows() && File.Exists(record.LauncherExePath))
                 {
                     TryCreateShortcuts(record.LauncherExePath, launcherDir);
                 }
 
-                return new InstallOperationResult(true, $"Space Engineers 2 Together v{version} erfolgreich installiert.", record);
+                TryDeleteDirectory(backupRootDir);
+                return new InstallOperationResult(true, $"Space Engineers 2 Together v{manifest.Version} erfolgreich installiert.", record);
             }
             catch (Exception ex)
             {
-                RollbackBackups(backups, replacedFiles);
-                return new InstallOperationResult(false, $"Installation fehlgeschlagen (Rollback durchgeführt): {ex.Message}", null);
+                RollbackResult rb = RollbackBackups(backups, createdTargets, onRollbackTargetTestHook);
+                if (rb.Complete)
+                {
+                    TryDeleteDirectory(backupRootDir);
+                    return new InstallOperationResult(false,
+                        $"Installation fehlgeschlagen (Rollback vollständig durchgeführt): {ex.Message}", null);
+                }
+
+                return new InstallOperationResult(false,
+                    $"Installation fehlgeschlagen ({ex.Message}). Rollback unvollständig für: {string.Join(", ", rb.FailedTargets)}. Sicherung behalten unter: {backupRootDir}",
+                    null,
+                    RetainedBackupPath: backupRootDir);
             }
             finally
             {
                 TryDeleteDirectory(tempExtractDir);
-                TryDeleteDirectory(backupPluginDir);
-                TryDeleteDirectory(backupLauncherDir);
             }
         }
         finally
@@ -264,43 +378,90 @@ public static class TogetherInstaller
                 return new InstallOperationResult(false, "Ein anderer Installations- oder Updatevorgang läuft bereits.", null);
             }
 
-            LocalInstallRecord? record = TryLoadInstallRecord(game2Dir);
             string pluginDir = GetPluginDirectory(game2Dir);
+            LocalInstallRecord? record = TryLoadInstallRecord(game2Dir);
             string launcherDir = launcherDirOverride ?? record?.LauncherDir ?? GetDefaultLauncherDirectory();
 
-            // Remove only Together-owned files; preserve together_config.json if user wants, or remove Together folder if only owned files remain.
-            if (Directory.Exists(pluginDir))
+            // 1) Validate record & build explicit safe deletion list BEFORE deleting anything!
+            List<string> filesToDelete = new();
+
+            if (record is not null)
             {
-                if (record?.OwnedPluginFiles is { Count: > 0 })
+                if (!string.Equals(record.ProductId, ReleaseManifest.ExpectedProductId, StringComparison.Ordinal))
                 {
-                    foreach (string rel in record.OwnedPluginFiles)
+                    return new InstallOperationResult(false, $"Ungültige Produktkennung im Installationsdatensatz ('{record.ProductId}'); Deinstallation abgebrochen.", null);
+                }
+
+                foreach (string rel in record.OwnedPluginFiles)
+                {
+                    if (string.Equals(rel, ConfigFileName, StringComparison.OrdinalIgnoreCase))
                     {
-                        string path = Path.Combine(pluginDir, rel);
-                        if (File.Exists(path)) File.Delete(path);
+                        continue;
                     }
+                    if (!TryResolveSafeChildPath(pluginDir, rel, out string safePath))
+                    {
+                        return new InstallOperationResult(false, $"Ungültiger Plugin-Dateipfad im Installationsdatensatz ('{rel}'); Deinstallation abgebrochen.", null);
+                    }
+                    filesToDelete.Add(safePath);
                 }
 
-                foreach (string knownFile in new[] { "SE2Together.dll", "SE2Together.pdb", "Start-SE2Together.bat", "SE2Together.log", InstallRecordFileName })
+                foreach (string rel in record.OwnedLauncherFiles)
                 {
-                    string path = Path.Combine(pluginDir, knownFile);
-                    if (File.Exists(path)) File.Delete(path);
-                }
-
-                // If directory is now empty, remove it. (together_config.json may remain if desired, or if empty remove dir.)
-                if (Directory.GetFiles(pluginDir, "*", SearchOption.AllDirectories).Length == 0)
-                {
-                    TryDeleteDirectory(pluginDir);
+                    if (!TryResolveSafeChildPath(launcherDir, rel, out string safePath))
+                    {
+                        return new InstallOperationResult(false, $"Ungültiger Launcher-Dateipfad im Installationsdatensatz ('{rel}'); Deinstallation abgebrochen.", null);
+                    }
+                    filesToDelete.Add(safePath);
                 }
             }
 
-            if (Directory.Exists(launcherDir))
+            // Always include known core Together-owned files inside their validated roots
+            foreach (string knownPluginFile in new[] { "SE2Together.dll", "SE2Together.Distribution.dll", "SE2Together.pdb", "Start-SE2Together.bat", "SE2Together.log", InstallRecordFileName })
             {
-                TryDeleteDirectory(launcherDir);
+                if (TryResolveSafeChildPath(pluginDir, knownPluginFile, out string safePath))
+                {
+                    filesToDelete.Add(safePath);
+                }
             }
+
+            if (TryResolveSafeChildPath(launcherDir, "SE2Together.Launcher.exe", out string launcherExe))
+            {
+                filesToDelete.Add(launcherExe);
+            }
+
+            // 2) Execute deletions and track any failures
+            List<string> deleteErrors = new();
+            foreach (string path in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception ex)
+                {
+                    deleteErrors.Add($"{path}: {ex.Message}");
+                }
+            }
+
+            // Remove directories ONLY if completely empty (never delete foreign files or subfolders)
+            DeleteDirectoryIfEmpty(pluginDir);
+            DeleteDirectoryIfEmpty(launcherDir);
 
             if (removeShortcuts && OperatingSystem.IsWindows())
             {
                 TryRemoveShortcuts();
+            }
+
+            if (deleteErrors.Count > 0)
+            {
+                return new InstallOperationResult(false,
+                    $"Deinstallation unvollständig; folgende Dateien konnten nicht entfernt werden: {string.Join("; ", deleteErrors)}",
+                    null);
             }
 
             return new InstallOperationResult(true, "Space Engineers 2 Together wurde sauber deinstalliert (Konfiguration und Alt-Mods blieben erhalten).", null);
@@ -322,9 +483,9 @@ public static class TogetherInstaller
         string srcFile,
         string dstFile,
         string backupRoot,
-        string relPath,
+        string backupKey,
         List<(string Target, string Backup)> backups,
-        List<string> replacedFiles)
+        List<string> createdTargets)
     {
         string? dstParent = Path.GetDirectoryName(dstFile);
         if (!string.IsNullOrEmpty(dstParent))
@@ -334,7 +495,7 @@ public static class TogetherInstaller
 
         if (File.Exists(dstFile))
         {
-            string backupFile = Path.Combine(backupRoot, relPath);
+            string backupFile = Path.Combine(backupRoot, backupKey);
             string? backupParent = Path.GetDirectoryName(backupFile);
             if (!string.IsNullOrEmpty(backupParent))
             {
@@ -343,19 +504,38 @@ public static class TogetherInstaller
             File.Copy(dstFile, backupFile, overwrite: true);
             backups.Add((dstFile, backupFile));
         }
+        else
+        {
+            createdTargets.Add(dstFile);
+        }
 
-        File.Copy(srcFile, dstFile, overwrite: true);
-        replacedFiles.Add(dstFile);
+        string tempDst = Path.Combine(dstParent ?? Path.GetTempPath(), $".{Path.GetFileName(dstFile)}.{Guid.NewGuid():N}.tmp");
+        File.Copy(srcFile, tempDst, overwrite: true);
+        File.Move(tempDst, dstFile, overwrite: true);
     }
 
-    private static void RollbackBackups(List<(string Target, string Backup)> backups, List<string> replacedFiles)
+    private sealed record RollbackResult(bool Complete, IReadOnlyList<string> FailedTargets);
+
+    private static RollbackResult RollbackBackups(
+        List<(string Target, string Backup)> backups,
+        List<string> createdTargets,
+        Action<string>? onRollbackTargetTestHook)
     {
+        List<string> failed = new();
         HashSet<string> backedUpTargets = new(backups.Select(b => b.Target), StringComparer.OrdinalIgnoreCase);
-        foreach (string created in replacedFiles)
+
+        foreach (string created in createdTargets)
         {
             if (!backedUpTargets.Contains(created))
             {
-                try { if (File.Exists(created)) File.Delete(created); } catch { }
+                try
+                {
+                    if (File.Exists(created)) File.Delete(created);
+                }
+                catch
+                {
+                    failed.Add(created);
+                }
             }
         }
 
@@ -363,15 +543,36 @@ public static class TogetherInstaller
         {
             try
             {
+                onRollbackTargetTestHook?.Invoke(target);
                 if (File.Exists(backup))
                 {
+                    string? parent = Path.GetDirectoryName(target);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                     File.Copy(backup, target, overwrite: true);
                 }
             }
             catch
             {
-                // Best-effort rollback.
+                failed.Add(target);
             }
+        }
+
+        return new RollbackResult(failed.Count == 0, failed);
+    }
+
+    private static void DeleteDirectoryIfEmpty(string dirPath)
+    {
+        try
+        {
+            if (Directory.Exists(dirPath) &&
+                Directory.GetFileSystemEntries(dirPath, "*", SearchOption.AllDirectories).Length == 0)
+            {
+                Directory.Delete(dirPath, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore non-empty or locked dir cleanup.
         }
     }
 

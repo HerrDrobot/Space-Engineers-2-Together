@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,22 +20,128 @@ using SE2Together.Distribution;
 namespace SE2Together.UI;
 
 /// <summary>
+/// Testable state coordinator for MainMenu update status, delayed check arrival,
+/// menu generation invalidation, and Game2/manifest resolution.
+/// </summary>
+public sealed class MainMenuUpdateCoordinator
+{
+    private readonly object _gate = new();
+    private long _menuGeneration;
+    private bool _disposed;
+    private UpdateCheckResult? _latestCheck;
+    private Action<UpdateCheckResult>? _activeUiUpdater;
+
+    public UpdateCheckResult? LatestCheck
+    {
+        get { lock (_gate) { return _latestCheck; } }
+    }
+
+    public static string ResolveGame2Directory(string pluginDirectory)
+    {
+        return Path.GetFullPath(Path.Combine(pluginDirectory, "..", ".."));
+    }
+
+    public static string? ResolveManifestUrl(TogetherConfig config, string pluginDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(config.UpdateRepository))
+        {
+            return config.UpdateRepository;
+        }
+
+        string game2Dir = ResolveGame2Directory(pluginDirectory);
+        LocalInstallRecord? installRec = TogetherInstaller.TryLoadInstallRecord(game2Dir);
+        return string.IsNullOrWhiteSpace(installRec?.UpdateManifestUrl) ? null : installRec.UpdateManifestUrl;
+    }
+
+    public long RegisterOpenMenu(Action<UpdateCheckResult> uiUpdater)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return -1;
+            }
+
+            long gen = ++_menuGeneration;
+            _activeUiUpdater = uiUpdater;
+            if (_latestCheck is not null)
+            {
+                uiUpdater(_latestCheck);
+            }
+            return gen;
+        }
+    }
+
+    public void InvalidateOpenMenu(long expectedGeneration)
+    {
+        lock (_gate)
+        {
+            if (_menuGeneration == expectedGeneration)
+            {
+                _menuGeneration++;
+                _activeUiUpdater = null;
+            }
+        }
+    }
+
+    public bool PublishCheckResult(UpdateCheckResult result)
+    {
+        Action<UpdateCheckResult>? updater;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            _latestCheck = result;
+            updater = _activeUiUpdater;
+        }
+
+        updater?.Invoke(result);
+        return updater is not null;
+    }
+
+    public bool IsMenuGenerationCurrent(long expectedGeneration)
+    {
+        lock (_gate)
+        {
+            return !_disposed && _menuGeneration == expectedGeneration;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _menuGeneration++;
+            _activeUiUpdater = null;
+        }
+    }
+}
+
+/// <summary>
 /// Minimal MainMenu update indicator and one-click "Aktualisieren und neu starten" integration.
 /// Runs update checks outside the game/UI tick and uses native IGameApp.ExitGame() for shutdown.
 /// </summary>
 public sealed class MainMenuUpdateOverlay : IDisposable
 {
+    private const string BadgeName = "SE2Together_UpdateBadge";
+
     private readonly TogetherConfig _config;
     private readonly TogetherLogger _logger;
     private readonly string _pluginDirectory;
+    private readonly MainMenuUpdateCoordinator _coordinator = new();
     private readonly CancellationTokenSource _cts = new();
 
     private UIEngineComponent? _uiEngine;
     private GameCoreScene? _coreScene;
     private IGameApp? _gameApp;
-    private UpdateCheckResult? _latestCheck;
     private bool _updateInProgress;
     private int _disposed;
+
+    public MainMenuUpdateCoordinator Coordinator => _coordinator;
 
     public MainMenuUpdateOverlay(TogetherConfig config, TogetherLogger logger, string pluginDirectory)
     {
@@ -82,14 +187,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
 
     private void StartBackgroundUpdateCheck()
     {
-        string? game2Dir = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(_pluginDirectory)));
-        LocalInstallRecord? installRec = !string.IsNullOrEmpty(game2Dir)
-            ? TogetherInstaller.TryLoadInstallRecord(game2Dir)
-            : null;
-
-        string? manifestUrl = !string.IsNullOrWhiteSpace(_config.UpdateRepository)
-            ? _config.UpdateRepository
-            : installRec?.UpdateManifestUrl;
+        string? manifestUrl = MainMenuUpdateCoordinator.ResolveManifestUrl(_config, _pluginDirectory);
 
         _ = Task.Run(async () =>
         {
@@ -101,8 +199,8 @@ public sealed class MainMenuUpdateOverlay : IDisposable
                     UpdateChannel.Alpha,
                     _cts.Token).ConfigureAwait(false);
 
-                _latestCheck = result;
                 _logger.Info($"[MainMenuUI] Background update check: Status={result.Status}, Message={result.Message}");
+                _coordinator.PublishCheckResult(result);
             }
             catch (Exception ex)
             {
@@ -135,16 +233,14 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             return;
         }
 
-        UpdateCheckResult? check = _latestCheck;
-        string statusText = check switch
+        // Prevent duplicate badges on the same MainMenuScreen
+        for (int i = rootPanel.Children.Count - 1; i >= 0; i--)
         {
-            null => "Updateprüfung läuft...",
-            { Status: UpdateCheckStatus.NotConfigured } => "Updatequelle noch nicht eingerichtet",
-            { Status: UpdateCheckStatus.UpdateAvailable, AvailableManifest: not null } => $"Update verfügbar: {check.AvailableManifest.Version}",
-            _ => check.Message
-        };
-
-        bool hasUpdate = check?.Status == UpdateCheckStatus.UpdateAvailable && check.AvailableManifest is not null;
+            if (rootPanel.Children[i] is Border existing && existing.Name == BadgeName)
+            {
+                rootPanel.Children.RemoveAt(i);
+            }
+        }
 
         StackPanel stack = new()
         {
@@ -161,50 +257,48 @@ public sealed class MainMenuUpdateOverlay : IDisposable
 
         TextBlock statusBlock = new()
         {
-            Text = statusText,
-            Foreground = hasUpdate ? Brushes.Cyan : Brushes.LightGray,
+            Text = "Updateprüfung läuft...",
+            Foreground = Brushes.LightGray,
             FontSize = 11
         };
         stack.Children.Add(statusBlock);
 
-        if (hasUpdate && check?.AvailableManifest is not null)
+        Button updateBtn = new()
         {
-            ReleaseManifest targetManifest = check.AvailableManifest;
-            Button updateBtn = new()
+            Content = "Aktualisieren und neu starten",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Padding = new Thickness(10, 4),
+            Margin = new Thickness(0, 4, 0, 0),
+            IsVisible = false
+        };
+        stack.Children.Add(updateBtn);
+
+        ReleaseManifest? pendingManifest = null;
+        updateBtn.Click += async (_, _) =>
+        {
+            if (_updateInProgress || pendingManifest is null)
             {
-                Content = "Aktualisieren und neu starten",
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(10, 4),
-                Margin = new Thickness(0, 4, 0, 0)
-            };
+                return;
+            }
+            _updateInProgress = true;
+            updateBtn.IsEnabled = false;
+            statusBlock.Text = $"Lade {pendingManifest.Version}...";
 
-            updateBtn.Click += async (_, _) =>
+            try
             {
-                if (_updateInProgress)
-                {
-                    return;
-                }
-                _updateInProgress = true;
-                updateBtn.IsEnabled = false;
-                statusBlock.Text = $"Lade {targetManifest.Version}...";
-
-                try
-                {
-                    await ExecuteOrderedUpdateAndRestartAsync(targetManifest, statusBlock);
-                }
-                catch (Exception ex)
-                {
-                    _updateInProgress = false;
-                    updateBtn.IsEnabled = true;
-                    statusBlock.Text = $"Update fehlgeschlagen: {ex.Message}";
-                }
-            };
-
-            stack.Children.Add(updateBtn);
-        }
+                await ExecuteOrderedUpdateAndRestartAsync(pendingManifest, statusBlock);
+            }
+            catch (Exception ex)
+            {
+                _updateInProgress = false;
+                updateBtn.IsEnabled = true;
+                statusBlock.Text = $"Update fehlgeschlagen: {ex.Message}";
+            }
+        };
 
         Border badge = new()
         {
+            Name = BadgeName,
             Background = new SolidColorBrush(Color.FromArgb(190, 18, 22, 30)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(120, 100, 160, 220)),
             BorderThickness = new Thickness(1),
@@ -217,11 +311,46 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         };
 
         rootPanel.Children.Add(badge);
+
+        long menuGen = 0;
+        menuGen = _coordinator.RegisterOpenMenu(result =>
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_coordinator.IsMenuGenerationCurrent(menuGen))
+                {
+                    return;
+                }
+
+                ApplyCheckResultToControls(result, statusBlock, updateBtn, out pendingManifest);
+            });
+        });
+
+        mainMenu.OnDisposing += () => _coordinator.InvalidateOpenMenu(menuGen);
+    }
+
+    private static void ApplyCheckResultToControls(
+        UpdateCheckResult check,
+        TextBlock statusBlock,
+        Button updateBtn,
+        out ReleaseManifest? pendingManifest)
+    {
+        bool hasUpdate = check.Status == UpdateCheckStatus.UpdateAvailable && check.AvailableManifest is not null;
+        pendingManifest = hasUpdate ? check.AvailableManifest : null;
+
+        statusBlock.Text = check.Status switch
+        {
+            UpdateCheckStatus.NotConfigured => "Updatequelle noch nicht eingerichtet",
+            UpdateCheckStatus.UpdateAvailable when check.AvailableManifest is not null => $"Update verfügbar: {check.AvailableManifest.Version}",
+            _ => check.Message
+        };
+        statusBlock.Foreground = hasUpdate ? Brushes.Cyan : Brushes.LightGray;
+        updateBtn.IsVisible = hasUpdate;
+        updateBtn.IsEnabled = hasUpdate;
     }
 
     private async Task ExecuteOrderedUpdateAndRestartAsync(ReleaseManifest manifest, TextBlock statusBlock)
     {
-        // Only allow one-click restart from MainMenu when no world session is loaded.
         if (_coreScene?.GameServer is not null || _coreScene?.GameClient is not null)
         {
             Dispatcher.UIThread.Post(() => statusBlock.Text = "Bitte zuerst die laufende Welt verlassen.");
@@ -229,7 +358,12 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             return;
         }
 
-        UpdateDownloadResult dl = await TogetherUpdater.DownloadAndVerifyPackageAsync(manifest, _cts.Token).ConfigureAwait(false);
+        string game2Dir = MainMenuUpdateCoordinator.ResolveGame2Directory(_pluginDirectory);
+        UpdateDownloadResult dl = await TogetherUpdater.DownloadAndVerifyPackageAsync(
+            manifest,
+            _cts.Token,
+            installedGameBuild: TogetherProductInfo.ExpectedGameBuild).ConfigureAwait(false);
+
         if (!dl.Success || string.IsNullOrEmpty(dl.StagedZipPath))
         {
             Dispatcher.UIThread.Post(() => statusBlock.Text = dl.Message);
@@ -237,7 +371,6 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             return;
         }
 
-        string game2Dir = Path.GetFullPath(Path.Combine(_pluginDirectory, "..", ".."));
         LocalInstallRecord? rec = TogetherInstaller.TryLoadInstallRecord(game2Dir);
         string launcherDir = rec?.LauncherDir ?? TogetherInstaller.GetDefaultLauncherDirectory();
         string launcherExe = rec?.LauncherExePath ?? Path.Combine(launcherDir, "SE2Together.Launcher.exe");
@@ -294,6 +427,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             return;
         }
 
+        _coordinator.Dispose();
         _cts.Cancel();
         _cts.Dispose();
 

@@ -48,6 +48,7 @@ $pdbPath = Join-Path $repoRoot "src\SE2Together\bin\$Configuration\SE2Together.p
 if (-not (Test-Path $dllPath)) { throw "Built DLL not found at $dllPath" }
 
 $dllHash = (Get-FileHash $dllPath -Algorithm SHA256).Hash
+$distDllHash = (Get-FileHash $distDllPath -Algorithm SHA256).Hash
 $launcherHash = (Get-FileHash $launcherExe -Algorithm SHA256).Hash
 
 $payloadRoot = Join-Path $stageDir "payload"
@@ -96,6 +97,11 @@ $manifest = [ordered]@{
             relativePath = "SE2Together/SE2Together.dll"
             sizeBytes    = (Get-Item $dllPath).Length
             sha256       = $dllHash
+        },
+        @{
+            relativePath = "SE2Together/SE2Together.Distribution.dll"
+            sizeBytes    = (Get-Item $distDllPath).Length
+            sha256       = $distDllHash
         },
         @{
             relativePath = "Launcher/SE2Together.Launcher.exe"
