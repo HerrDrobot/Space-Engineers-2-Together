@@ -120,7 +120,8 @@ public static class TogetherUpdater
                 null);
         }
 
-        if (manifest is null || !manifest.IsValid(out string validationError))
+        string validationError = "Manifest war leer.";
+        if (manifest is null || !manifest.IsValid(out validationError))
         {
             return new UpdateCheckResult(
                 UpdateCheckStatus.InvalidManifest,
