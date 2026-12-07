@@ -184,7 +184,8 @@ public static class ExternalUpdateHelper
             return 5;
         }
 
-        if (manifest is null || !manifest.IsValid(out string manifestErr))
+        string manifestErr = "Manifest war leer.";
+        if (manifest is null || !manifest.IsValid(out manifestErr))
         {
             WriteUpdaterLog(logPath, $"ABORT: Ungültiges Manifest: {manifestErr}");
             return 5;
