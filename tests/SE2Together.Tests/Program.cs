@@ -423,12 +423,14 @@ internal static class Program
     private static string CreateTestPackageZip(string path, Dictionary<string, string> entries)
     {
         if (File.Exists(path)) File.Delete(path);
-        using ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (KeyValuePair<string, string> kv in entries)
+        using (ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Create))
         {
-            ZipArchiveEntry entry = zip.CreateEntry(kv.Key);
-            using StreamWriter writer = new(entry.Open());
-            writer.Write(kv.Value);
+            foreach (KeyValuePair<string, string> kv in entries)
+            {
+                ZipArchiveEntry entry = zip.CreateEntry(kv.Key);
+                using StreamWriter writer = new(entry.Open());
+                writer.Write(kv.Value);
+            }
         }
         return PackageValidator.ComputeFileSha256(path);
     }
