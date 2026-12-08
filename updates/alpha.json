@@ -1,0 +1,34 @@
+{
+  "productName": "Space Engineers 2 Together",
+  "productId": "SE2Together",
+  "version": "0.1.0-alpha.10",
+  "assemblyVersion": "0.1.0.10",
+  "channel": "alpha",
+  "protocolId": "SE2TOGETHER_PROTO_V1",
+  "targetGameBuild": "4.1.1.84",
+  "packageFileName": "SE2Together-0.1.0-alpha.10-stage.zip",
+  "packageSizeBytes": 45088517,
+  "packageSha256": "F3A5CAC6977AE0FAC6D4D29E2F1FB8AC3A1E1C1DD18A38A749DBE4EF6786C6BC",
+  "installedArtifacts": [
+    {
+      "sizeBytes": 75264,
+      "relativePath": "SE2Together/SE2Together.dll",
+      "sha256": "7D9863BE152FBB186C836D4B7D218CEA5F8E1168A8A257511DFC48B255DF1105"
+    },
+    {
+      "sizeBytes": 75264,
+      "relativePath": "SE2Together/SE2Together.Distribution.dll",
+      "sha256": "B697769122152468AC1B7412839979266AD84F933B24C636609DD1061C4F43AB"
+    },
+    {
+      "sizeBytes": 50384083,
+      "relativePath": "Launcher/SE2Together.Launcher.exe",
+      "sha256": "1DEA76E7A3E7321AFAF521884AA1F80B8390C8A78DE7CF447A9530F9C42E63AB"
+    }
+  ],
+  "publishedAtUtc": "2026-12-08T17:56:43.9563091+01:00",
+  "stageOnly": false,
+  "gitCommit": "60c93c8",
+  "feedUrl": "https://raw.githubusercontent.com/HerrDrobot/Space-Engineers-2-Together/main/updates/alpha.json",
+  "downloadUrl": "https://github.com/HerrDrobot/Space-Engineers-2-Together/releases/download/v0.1.0-alpha.10/SE2Together-0.1.0-alpha.10-stage.zip"
+}
