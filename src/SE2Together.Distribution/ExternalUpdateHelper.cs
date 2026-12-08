@@ -116,7 +116,8 @@ public static class ExternalUpdateHelper
     public static int RunApplyUpdateWorker(
         string[] args,
         int waitTimeoutMs = 30000,
-        string? logPathOverride = null)
+        string? logPathOverride = null,
+        bool createShortcuts = true)
     {
         string logPath = logPathOverride ?? GetDefaultUpdaterLogPath();
         // Expected: --apply-update <pid> <zipPath> <game2Dir> <launcherDir> <manifestPath> <restartTarget>
@@ -196,7 +197,7 @@ public static class ExternalUpdateHelper
             game2Dir,
             launcherDir,
             manifest: manifest,
-            createShortcuts: true,
+            createShortcuts: createShortcuts,
             allowSelfLauncherOverwrite: true);
 
         if (!result.Success)

@@ -100,8 +100,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.6", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.6", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.7", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.7", "Unexpected NumericAssemblyVersion");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
     }
 
@@ -732,12 +732,23 @@ internal static class Program
         }
     }
 
+    private static (bool Exists, long Length, string? Sha256) SnapshotShortcut(string path)
+    {
+        if (!File.Exists(path)) return (false, 0, null);
+        return (true, new FileInfo(path).Length, PackageValidator.ComputeFileSha256(path));
+    }
+
     private static void TestExternalUpdateHelper()
     {
+        string desktopLink = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), TogetherInstaller.ShortcutName);
+        string startMenuLink = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "Space Engineers 2 Together", TogetherInstaller.ShortcutName);
+        var desktopBefore = SnapshotShortcut(desktopLink);
+        var startMenuBefore = SnapshotShortcut(startMenuLink);
+
         string root = Path.Combine(Path.GetTempPath(), "SE2Together_HelperTest_" + Guid.NewGuid().ToString("N"));
         string game2 = Path.Combine(root, "Game2");
         string launcher = Path.Combine(root, "Launcher");
-        string zipPath = Path.Combine(root, "v6.zip");
+        string zipPath = Path.Combine(root, "v7.zip");
         string manifestPath = Path.Combine(root, "m.json");
         string logPath = Path.Combine(root, "updater.log");
         try
@@ -747,10 +758,10 @@ internal static class Program
             File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
             File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
 
-            (_, ReleaseManifest m6, _) = BuildDistinctManagedPackageZip(
-                zipPath, "0.1.0-alpha.6", "0.1.0.6",
+            (_, ReleaseManifest m7, _) = BuildDistinctManagedPackageZip(
+                zipPath, "0.1.0-alpha.7", "0.1.0.7",
                 new Dictionary<string, byte[]> { ["Launcher/SE2Together.Launcher.exe"] = System.Text.Encoding.UTF8.GetBytes("not-a-pe-exe") });
-            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m6, ReleaseManifest.JsonOptions));
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m7, ReleaseManifest.JsonOptions));
 
             using Process sleeper = Process.Start(new ProcessStartInfo
             {
@@ -764,7 +775,8 @@ internal static class Program
                 int rcTimeout = ExternalUpdateHelper.RunApplyUpdateWorker(
                     new[] { "--apply-update", sleeper.Id.ToString(), zipPath, game2, launcher, manifestPath, "none" },
                     waitTimeoutMs: 100,
-                    logPathOverride: logPath);
+                    logPathOverride: logPath,
+                    createShortcuts: false);
                 AssertTrue(rcTimeout == 3, $"Expected exit code 3 on WaitForExit timeout, got {rcTimeout}");
             }
             finally
@@ -775,17 +787,24 @@ internal static class Program
             int rcBadManifest = ExternalUpdateHelper.RunApplyUpdateWorker(
                 new[] { "--apply-update", "0", zipPath, game2, launcher, Path.Combine(root, "missing.json"), "none" },
                 waitTimeoutMs: 500,
-                logPathOverride: logPath);
+                logPathOverride: logPath,
+                createShortcuts: false);
             AssertTrue(rcBadManifest == 5, $"Expected exit code 5 on missing manifest, got {rcBadManifest}");
 
             // Non-executable launcher restart target must return exit code 6 and log RESTART FAILED (launcher)
             int rcLauncherRestartFail = ExternalUpdateHelper.RunApplyUpdateWorker(
                 new[] { "--apply-update", "0", zipPath, game2, launcher, manifestPath, "launcher" },
                 waitTimeoutMs: 500,
-                logPathOverride: logPath);
+                logPathOverride: logPath,
+                createShortcuts: false);
             AssertTrue(rcLauncherRestartFail == 6, $"Expected exit code 6 on failed launcher restart, got {rcLauncherRestartFail}");
             string logText = File.ReadAllText(logPath);
             AssertTrue(logText.Contains("RESTART FAILED (launcher)"), "Updater log must record failed launcher restart");
+
+            var desktopAfter = SnapshotShortcut(desktopLink);
+            var startMenuAfter = SnapshotShortcut(startMenuLink);
+            AssertTrue(desktopBefore == desktopAfter, "TestExternalUpdateHelper must not modify user Desktop shortcut");
+            AssertTrue(startMenuBefore == startMenuAfter, "TestExternalUpdateHelper must not modify user Start Menu shortcut");
         }
         finally
         {
