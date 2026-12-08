@@ -19,6 +19,15 @@ $versionJson = Get-Content (Join-Path $repoRoot "version.json") -Raw | ConvertFr
 $candidateVersion = $versionJson.candidateVersion
 $assemblyVersion = $versionJson.assemblyVersion
 $packagePrefix = $versionJson.packagePrefix
+$expectedTargetGameBuild = $versionJson.targetGameBuild
+
+$vrageLibPath = Join-Path $GameDir "VRage.Library.dll"
+if (-not (Test-Path $vrageLibPath)) { throw "Game2 VRage.Library.dll not found at $vrageLibPath" }
+$detectedGameBuild = [System.Reflection.AssemblyName]::GetAssemblyName($vrageLibPath).Version.ToString()
+if ($detectedGameBuild -ne $expectedTargetGameBuild) {
+    throw "Game build mismatch before staging: version.json expects '$expectedTargetGameBuild', but '$GameDir' contains '$detectedGameBuild'."
+}
+Write-Host "=== Verified GameDir build: $detectedGameBuild ==="
 
 $stageDir = Join-Path $repoRoot "artifacts\stage"
 if (-not (Test-Path $stageDir)) { New-Item -ItemType Directory -Path $stageDir -Force | Out-Null }

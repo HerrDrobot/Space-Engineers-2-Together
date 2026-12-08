@@ -373,7 +373,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
                 () => TogetherUpdater.DownloadAndVerifyPackageAsync(
                     pendingManifest,
                     _cts.Token,
-                    installedGameBuild: TogetherProductInfo.ExpectedGameBuild),
+                    installedGameBuild: typeof(Keen.Game2.Simulation.GameFeatureConfig).Assembly.GetName().Version?.ToString() ?? "unknown"),
                 (launcherExe, pid, stagedZip, game2Dir, launcherDir, manifest) =>
                     ExternalUpdateHelper.TrySpawnExternalApply(launcherExe, pid, stagedZip, game2Dir, launcherDir, manifest, "game"),
                 () => ResolveGameApp()?.ExitGame(),

@@ -3,16 +3,19 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Keen.Game2.Client.GameSystems.PlayerControl;
+using Keen.Game2.Client.UI.Menu.MainMenu;
 using Keen.Game2.Client.WorldObjects.Character;
 using Keen.Game2.Game.RuntimeSystems.GameSessions;
 using Keen.Game2.Game.SessionComponents;
 using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.GameSystems.Control;
 using Keen.Game2.Simulation.GameSystems.SceneSubset;
+using Keen.Game2.Simulation.RuntimeSystems;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
 using Keen.Game2.Simulation.RuntimeSystems.CoreScenes;
 using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.Core.Services.Networking;
+using Keen.VRage.UI.EngineComponents;
 using SE2Together.Core;
 using SE2Together.Session;
 
@@ -25,21 +28,21 @@ public sealed record CompatibilityCheckResult(
     IReadOnlyList<string> Warnings);
 
 /// <summary>
-/// Validates required native engine metadata/bindings and optional diagnostic bindings at startup.
-/// Required binding errors set IsCompatible=false and block engine activation.
+/// Validates required native engine metadata/bindings and supported game build at startup.
+/// Any required binding error or unsupported game build sets IsCompatible=false and blocks engine activation.
 /// </summary>
 public static class EngineCompatibilityChecker
 {
-    public static CompatibilityCheckResult Check()
+    public static CompatibilityCheckResult Check(string? detectedBuildOverride = null)
     {
         List<string> errors = new();
         List<string> warnings = new();
 
         Assembly gameSimAsm = typeof(GameFeatureConfig).Assembly;
-        string detectedBuild = gameSimAsm.GetName().Version?.ToString() ?? "unknown";
+        string detectedBuild = detectedBuildOverride ?? (gameSimAsm.GetName().Version?.ToString() ?? "unknown");
         if (!string.Equals(detectedBuild, TogetherProductInfo.ExpectedGameBuild, StringComparison.Ordinal))
         {
-            warnings.Add($"Game build mismatch: expected {TogetherProductInfo.ExpectedGameBuild}, detected {detectedBuild}.");
+            errors.Add($"Unsupported game build: expected {TogetherProductInfo.ExpectedGameBuild}, detected {detectedBuild}.");
         }
 
         // Required core multiplayer & session lifecycle contracts
@@ -52,6 +55,12 @@ public static class EngineCompatibilityChecker
         CheckProperty(typeof(IHostedGameSessionProvider), nameof(IHostedGameSessionProvider.HostedGameSession), expectedType: null, errors);
         CheckMethod(typeof(IHostedGameSession), nameof(IHostedGameSession.SetJoinableType), errors);
         CheckProperty(typeof(WorldSessionComponent), nameof(WorldSessionComponent.OwnedSession), expectedType: null, errors);
+        CheckProperty(typeof(UIEngineComponent), nameof(UIEngineComponent.ScreenManager), expectedType: null, errors);
+        CheckMethod(typeof(IGameApp), nameof(IGameApp.ExitGame), errors);
+        if (typeof(MainMenuScreen) is null)
+        {
+            errors.Add("Missing MainMenuScreen.");
+        }
 
         TickManagementAdapter tickAdapter = new();
         if (!tickAdapter.IsBound)

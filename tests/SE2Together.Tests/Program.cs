@@ -100,8 +100,10 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.7", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.7", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.8", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.8", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.ExpectedGameBuild == ReleaseManifest.ExpectedGameBuild, "ExpectedGameBuild must match ReleaseManifest.ExpectedGameBuild");
+        AssertTrue(ReleaseManifest.ExpectedGameBuild == "4.1.1.84", "Target game build must be 4.1.1.84");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
     }
 
@@ -163,7 +165,14 @@ internal static class Program
         CompatibilityCheckResult result = EngineCompatibilityChecker.Check();
         foreach (string w in result.Warnings) Console.WriteLine($"       [WARN] {w}");
         foreach (string e in result.Errors) Console.WriteLine($"       [ERR]  {e}");
+        AssertTrue(result.DetectedGameBuild == "4.1.1.84", $"Expected detected build 4.1.1.84, got {result.DetectedGameBuild}");
         AssertTrue(result.IsCompatible, $"Engine compatibility check failed for build {result.DetectedGameBuild}");
+
+        // Unapproved build (e.g. old 4.0.0.3169) must fail compatibility and block bridge activation
+        CompatibilityCheckResult oldBuildCompat = EngineCompatibilityChecker.Check("4.0.0.3169");
+        AssertTrue(!oldBuildCompat.IsCompatible, "Unapproved game build 4.0.0.3169 must fail EngineCompatibilityChecker");
+        AssertTrue(!TogetherPlugin.ShouldActivateBridge(ConflictReport.Clean, oldBuildCompat),
+            "Unsupported game build must prevent bridge activation");
     }
 
     private static void TestCompatibilityGate()
@@ -678,8 +687,14 @@ internal static class Program
             wrongProto.ProtocolId = "WRONG_PROTO";
             AssertTrue(!PackageValidator.ValidateZipFile(normalZip, wrongProto).IsValid, "Wrong ProtocolId must be rejected");
 
-            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, baseManifest, installedGameBuild: "4.0.0.9999").IsValid,
-                "Mismatched TargetGameBuild must be rejected");
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, baseManifest, installedGameBuild: "4.0.0.3169").IsValid,
+                "Old unapproved build 4.0.0.3169 must be rejected against 4.1.1.84 manifest");
+
+            // Also verify that an alpha.7 manifest targeting 4.0.0.3169 is rejected against installed 4.1.1.84
+            ReleaseManifest oldTargetManifest = CloneManifest(baseManifest);
+            oldTargetManifest.TargetGameBuild = "4.0.0.3169";
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, oldTargetManifest, installedGameBuild: "4.1.1.84").IsValid,
+                "Package targeting 4.0.0.3169 must be rejected on installed 4.1.1.84");
 
             ReleaseManifest wrongArtHash = CloneManifest(baseManifest);
             wrongArtHash.InstalledArtifacts[0].Sha256 = new string('F', 64);

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
+using SE2Together.Distribution;
 
 namespace SE2Together.Core;
 
@@ -16,11 +17,11 @@ public static class TogetherProductInfo
     public const string ConfigFileName = "together_config.json";
     public const string LogFileName = "SE2Together.log";
     public const string PackagePrefix = "SE2Together-";
-    public const string ProtocolId = "SE2TOGETHER_PROTO_V1";
-    public const string ExpectedGameBuild = "4.0.0.3169";
+    public const string ProtocolId = ReleaseManifest.ExpectedProtocolId;
+    public const string ExpectedGameBuild = ReleaseManifest.ExpectedGameBuild;
 
-    public const string CandidateVersion = "0.1.0-alpha.7";
-    public const string NumericAssemblyVersion = "0.1.0.7";
+    public const string CandidateVersion = "0.1.0-alpha.8";
+    public const string NumericAssemblyVersion = "0.1.0.8";
 
     public static string GetInformationalVersion()
     {

@@ -19,7 +19,7 @@ public sealed class ReleaseManifest
     public const string ExpectedProductId = "SE2Together";
     public const string ExpectedProductName = "Space Engineers 2 Together";
     public const string ExpectedProtocolId = "SE2TOGETHER_PROTO_V1";
-    public const string ExpectedGameBuild = "4.0.0.3169";
+    public const string ExpectedGameBuild = "4.1.1.84";
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
