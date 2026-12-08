@@ -8,9 +8,11 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Keen.Game2.Client.UI.Menu.MainMenu;
+using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.RuntimeSystems;
 using Keen.Game2.Simulation.RuntimeSystems.CoreScenes;
 using Keen.VRage.Core.EngineComponents;
+using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.UI.EngineComponents;
 using Keen.VRage.UI.Screens;
@@ -179,21 +181,28 @@ public sealed class MainMenuUpdateOverlay : IDisposable
     private readonly TogetherConfig _config;
     private readonly TogetherLogger _logger;
     private readonly string _pluginDirectory;
+    private readonly JoinCoordinator _joinCoordinator;
     private readonly MainMenuUpdateCoordinator _coordinator = new();
     private readonly CancellationTokenSource _cts = new();
 
     private UIEngineComponent? _uiEngine;
+    private IGameSessionsService? _sessionsService;
     private GameCoreScene? _coreScene;
     private IGameApp? _gameApp;
     private int _disposed;
 
     public MainMenuUpdateCoordinator Coordinator => _coordinator;
 
-    public MainMenuUpdateOverlay(TogetherConfig config, TogetherLogger logger, string pluginDirectory)
+    public MainMenuUpdateOverlay(
+        TogetherConfig config,
+        TogetherLogger logger,
+        string pluginDirectory,
+        JoinCoordinator joinCoordinator)
     {
         _config = config;
         _logger = logger;
         _pluginDirectory = pluginDirectory;
+        _joinCoordinator = joinCoordinator;
     }
 
     public void AttachToEngineBuilder(EngineBuilder engineBuilder)
@@ -223,6 +232,11 @@ public sealed class MainMenuUpdateOverlay : IDisposable
                 _uiEngine = ui;
                 _uiEngine.ScreenManager.OnScreenOpened += OnScreenOpened;
                 _logger.Info("[MainMenuUI] Subscribed to UIEngineComponent.ScreenManager.OnScreenOpened.");
+            }
+
+            if (_sessionsService is null)
+            {
+                _sessionsService = engineEntity.TryGet<IGameSessionsService>();
             }
         }
         catch (Exception ex)
@@ -285,11 +299,11 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         }
     }
 
-    public static void PlaceBadgeInRootPanel(Panel rootPanel, Control badge)
+    public static void PlaceBadgeInRootPanel(Panel rootPanel, Control badge, string elementName = BadgeName)
     {
         for (int i = rootPanel.Children.Count - 1; i >= 0; i--)
         {
-            if (rootPanel.Children[i] is Border existing && existing.Name == BadgeName)
+            if (rootPanel.Children[i] is Border existing && existing.Name == elementName)
             {
                 rootPanel.Children.RemoveAt(i);
             }
@@ -308,7 +322,12 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         rootPanel.Children.Add(badge);
     }
 
-    public static Border CreateUpdateBadgeControl(out TextBlock statusBlock, out Button updateBtn)
+    public static Border CreateUpdateBadgeControl(
+        out TextBlock statusBlock,
+        out Button updateBtn,
+        out TextBox joinCodeBox,
+        out Button joinBtn,
+        out TextBlock joinStatusBlock)
     {
         StackPanel stack = new()
         {
@@ -341,19 +360,69 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         };
         stack.Children.Add(updateBtn);
 
+        stack.Children.Add(new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Color.FromArgb(80, 140, 170, 220)),
+            Margin = new Thickness(0, 6, 0, 4)
+        });
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Mit Code beitreten",
+            Foreground = Brushes.White,
+            FontSize = 12,
+            FontWeight = FontWeight.SemiBold
+        });
+
+        StackPanel joinRow = new()
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6
+        };
+
+        joinCodeBox = new TextBox
+        {
+            Watermark = "Code (z. B. ABCD-EFGH)",
+            Width = 175
+        };
+        joinBtn = new Button
+        {
+            Content = "Beitreten",
+            Padding = new Thickness(10, 4)
+        };
+        joinRow.Children.Add(joinCodeBox);
+        joinRow.Children.Add(joinBtn);
+        stack.Children.Add(joinRow);
+
+        joinStatusBlock = new TextBlock
+        {
+            Text = "Bereit für Beitritt",
+            Foreground = Brushes.LightGray,
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 280
+        };
+        stack.Children.Add(joinStatusBlock);
+
         return new Border
         {
             Name = BadgeName,
-            Background = new SolidColorBrush(Color.FromArgb(190, 18, 22, 30)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(120, 100, 160, 220)),
+            Background = new SolidColorBrush(Color.FromArgb(205, 18, 22, 30)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(140, 100, 160, 220)),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(10, 8),
+            Padding = new Thickness(12, 10),
             Margin = new Thickness(16),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
             Child = stack
         };
+    }
+
+    public static Border CreateUpdateBadgeControl(out TextBlock statusBlock, out Button updateBtn)
+    {
+        return CreateUpdateBadgeControl(out statusBlock, out updateBtn, out _, out _, out _);
     }
 
     private void AttachPanelToMainMenu(MainMenuScreen mainMenu)
@@ -363,11 +432,51 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             return;
         }
 
-        Border badge = CreateUpdateBadgeControl(out TextBlock statusBlock, out Button updateBtn);
-        PlaceBadgeInRootPanel(rootPanel, badge);
+        _logger.Info($"[MainMenuUI] MainMenuScreen opened (GameFeatureConfig.MultiplayerEnabled={GameFeatureConfig.MultiplayerEnabled}).");
+
+        Border badge = CreateUpdateBadgeControl(
+            out TextBlock statusBlock,
+            out Button updateBtn,
+            out TextBox joinCodeBox,
+            out Button joinBtn,
+            out TextBlock joinStatusBlock);
+        PlaceBadgeInRootPanel(rootPanel, badge, BadgeName);
 
         ReleaseManifest? pendingManifest = null;
         long menuGen = 0;
+
+        joinBtn.Click += async (_, _) =>
+        {
+            if (!_coordinator.IsMenuGenerationCurrent(menuGen))
+            {
+                return;
+            }
+
+            joinBtn.IsEnabled = false;
+            joinStatusBlock.Text = "Suche Sitzung...";
+            joinStatusBlock.Foreground = Brushes.LightSkyBlue;
+
+            IGameSessionsService? sessions = ResolveSessionsService();
+            IGameApp? gameApp = ResolveGameApp();
+            JoinStateSnapshot res = await _joinCoordinator.TryJoinByCodeAsync(joinCodeBox.Text, sessions, gameApp).ConfigureAwait(false);
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_coordinator.IsMenuGenerationCurrent(menuGen))
+                {
+                    return;
+                }
+
+                joinStatusBlock.Text = res.StatusMessage;
+                joinStatusBlock.Foreground = res.Phase switch
+                {
+                    JoinPhase.Succeeded => Brushes.LightGreen,
+                    JoinPhase.Failed => Brushes.LightCoral,
+                    _ => Brushes.LightSkyBlue
+                };
+                joinBtn.IsEnabled = !res.IsBusy;
+            });
+        };
 
         updateBtn.Click += async (_, _) =>
         {
@@ -418,7 +527,30 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             });
         });
 
-        mainMenu.OnDisposing += _ => _coordinator.InvalidateOpenMenu(menuGen);
+        mainMenu.OnDisposing += _ =>
+        {
+            _coordinator.InvalidateOpenMenu(menuGen);
+            _joinCoordinator.InvalidatePendingAttempts();
+        };
+    }
+
+    private IGameSessionsService? ResolveSessionsService()
+    {
+        if (_sessionsService is not null)
+        {
+            return _sessionsService;
+        }
+
+        if (_coreScene is not null)
+        {
+            _sessionsService = _coreScene.Engine?.TryGet<IGameSessionsService>();
+            if (_sessionsService is null)
+            {
+                _coreScene.ForEach<IGameSessionsService>(svc => _sessionsService = svc);
+            }
+        }
+
+        return _sessionsService;
     }
 
     internal static async Task<MainMenuAttemptResult> ExecuteOrderedUpdateAndRestartCoreAsync(

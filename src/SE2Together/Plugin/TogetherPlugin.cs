@@ -23,7 +23,9 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
     private readonly TogetherLogger _logger;
     private readonly TogetherConfig _config;
     private readonly NativeSessionBridge _sessionBridge;
+    private readonly JoinCoordinator _joinCoordinator;
     private readonly MainMenuUpdateOverlay _mainMenuOverlay;
+    private readonly InGameMenuSessionPanel _inGameSessionPanel;
     private readonly ConflictReport _conflictReport;
     private readonly Action<EngineBuilder> _beforeEngineHandler;
     private readonly Action<List<VRageProject>> _beforeProjectsHandler;
@@ -61,7 +63,9 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _logger.Info($"Config loaded: MaxPlayers={_config.MaxPlayers}, DefaultLobbyVisibility={_config.DefaultLobbyVisibility}, DisableAutoPauseInMultiplayer={_config.DisableAutoPauseInMultiplayer}, AutoCheckUpdates={_config.AutoCheckUpdates}, CustomRepoConfigured={_config.IsCustomRepositoryConfigured}");
 
         _sessionBridge = new NativeSessionBridge(_config, _logger);
-        _mainMenuOverlay = new MainMenuUpdateOverlay(_config, _logger, _pluginDirectory);
+        _joinCoordinator = new JoinCoordinator(_logger);
+        _mainMenuOverlay = new MainMenuUpdateOverlay(_config, _logger, _pluginDirectory, _joinCoordinator);
+        _inGameSessionPanel = new InGameMenuSessionPanel(_sessionBridge, _logger);
 
         _beforeEngineHandler = OnBeforeEngineInstantiated;
         _beforeProjectsHandler = OnBeforeProjectsLoaded;
@@ -92,6 +96,7 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _bridgeActivated = true;
         _sessionBridge.OnBeforeEngineInstantiated(engineBuilder);
         _mainMenuOverlay.AttachToEngineBuilder(engineBuilder);
+        _inGameSessionPanel.AttachToEngineBuilder(engineBuilder);
     }
 
     private void OnBeforeProjectsLoaded(List<VRageProject> projects)
@@ -130,7 +135,9 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         _host.OnBeforeEngineInstantiated -= _beforeEngineHandler;
         _host.OnBeforeProjectsLoaded -= _beforeProjectsHandler;
 
+        _inGameSessionPanel.Dispose();
         _mainMenuOverlay.Dispose();
+        _joinCoordinator.Dispose();
         _sessionBridge.Dispose();
         _logger.Info($"=== {TogetherProductInfo.ProductName} disposed cleanly (BridgeActivated={_bridgeActivated}) ===");
         _logger.Dispose();

@@ -71,6 +71,9 @@ internal static class Program
         RunTest("MainMenuOverlay_GridPlacement_Spans1920Viewport", TestMainMenuGridPlacement);
         RunTest("Distribution_FeedWiring_AutoCheck_DowngradeGuard_AndRealHttpRedirect404", TestFeedWiringAndRealHttpRedirect);
         RunTest("Distribution_LauncherAndMainMenu_SharedSourceAndAutoCheckCounter", TestLauncherAndMainMenuAutoCheckCounter);
+        RunTest("Session_HostLobby_DelayedCode_DummyFallback_AndStaleA", TestHostLobbyAndStaleSession);
+        RunTest("Session_JoinCoordinator_InvalidNullFaultTimeoutAndSingleFlight", TestJoinCoordinator);
+        RunTest("UI_InGameSessionPanel_DeduplicatedAndNonBlocking", TestInGameSessionPanelLayout);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -103,8 +106,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.10", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.10", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.11", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.11", "Unexpected NumericAssemblyVersion");
         AssertTrue(TogetherProductInfo.ExpectedGameBuild == ReleaseManifest.ExpectedGameBuild, "ExpectedGameBuild must match ReleaseManifest.ExpectedGameBuild");
         AssertTrue(ReleaseManifest.ExpectedGameBuild == "4.1.1.84", "Target game build must be 4.1.1.84");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
@@ -1184,6 +1187,151 @@ internal static class Program
             RequestCount++;
             LastUri = request.RequestUri;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private static void TestHostLobbyAndStaleSession()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "SE2Together_LobbyTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            TogetherConfig cfg = new() { DefaultLobbyVisibility = "FriendsOnly", MaxPlayers = 4 };
+            using TogetherLogger logger = new(tempDir);
+            using NativeSessionBridge bridge = new(cfg, logger);
+
+            Entity hostA = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+            Entity hostB = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+
+            // 1) Real lobby with delayed JoinCode
+            long genA = bridge.BeginManagedSessionForTest(hostA, SessionRole.Host);
+            IHostedGameSession proxyA = DispatchProxy.Create<IHostedGameSession, ConfigurableHostedSessionProxy>();
+            var recA = (ConfigurableHostedSessionProxy)(object)proxyA;
+            recA.IsLobby = true;
+            recA.JoinCode = null;
+
+            bridge.OnHostedSessionReady(genA, hostA, proxyA);
+            AssertTrue(bridge.LobbySnapshot.Phase == HostLobbyPhase.WaitingForCode, "Expected WaitingForCode when JoinCode is initially null");
+            AssertTrue(bridge.LobbySnapshot.JoinCodeDisplay is null, "JoinCodeDisplay must be null while waiting");
+
+            SessionJoinCode code = SessionJoinCode.NewRandom();
+            recA.JoinCode = code;
+            bridge.PollJoinCodeOnceForTest();
+            AssertTrue(bridge.LobbySnapshot.Phase == HostLobbyPhase.Ready, "Expected Ready once JoinCode appears");
+            AssertTrue(bridge.LobbySnapshot.JoinCodeDisplay == code.ToDisplayString(), "Expected matching display code");
+
+            // 2) Dummy / non-lobby session -> DummyOrOffline, invite disabled
+            long genB = bridge.BeginManagedSessionForTest(hostB, SessionRole.Host);
+            IHostedGameSession dummyProxy = DispatchProxy.Create<IHostedGameSession, ConfigurableHostedSessionProxy>();
+            var dummyRec = (ConfigurableHostedSessionProxy)(object)dummyProxy;
+            dummyRec.IsLobby = false;
+
+            bridge.OnHostedSessionReady(genB, hostB, dummyProxy);
+            AssertTrue(bridge.LobbySnapshot.Phase == HostLobbyPhase.DummyOrOffline, "Expected DummyOrOffline when IsLobby=false");
+            AssertTrue(!bridge.TryInviteSteamFriend(out _), "Steam invite must be rejected on dummy/offline session");
+
+            // 3) Late completion from old session A must NOT overwrite B!
+            recA.JoinCode = SessionJoinCode.NewRandom();
+            bridge.OnHostedSessionReady(genA, hostA, proxyA);
+            AssertTrue(bridge.LobbySnapshot.SessionGeneration == genB, "Late A callback must not overwrite active session B");
+            AssertTrue(bridge.LobbySnapshot.Phase == HostLobbyPhase.DummyOrOffline, "B phase must remain unchanged");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestJoinCoordinator()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "SE2Together_JoinTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using TogetherLogger logger = new(tempDir);
+            using JoinCoordinator coord = new(logger);
+
+            // 1) Invalid code
+            JoinStateSnapshot badCode = coord.TryJoinByCodeCoreAsync("INVALID!", _ => Task.FromResult<GameSessionID?>(null), _ => Task.CompletedTask, TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            AssertTrue(badCode.Phase == JoinPhase.Failed, "Invalid code must fail");
+
+            SessionJoinCode validCode = SessionJoinCode.NewRandom();
+            string codeStr = validCode.ToDisplayString();
+            int loadCalls = 0;
+
+            // 2) Null sessionId -> Failed, 0 load calls
+            JoinStateSnapshot notFound = coord.TryJoinByCodeCoreAsync(codeStr, _ => Task.FromResult<GameSessionID?>(null), _ => { loadCalls++; return Task.CompletedTask; }, TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            AssertTrue(notFound.Phase == JoinPhase.Failed && loadCalls == 0, "Null GameSessionID must fail without calling LoadNetworkClientAsync");
+
+            // 3) Async exception -> Failed
+            JoinStateSnapshot faulted = coord.TryJoinByCodeCoreAsync(codeStr, _ => Task.FromException<GameSessionID?>(new InvalidOperationException("Steam down")), _ => { loadCalls++; return Task.CompletedTask; }, TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            AssertTrue(faulted.Phase == JoinPhase.Failed && loadCalls == 0, "Faulted search must fail cleanly");
+
+            // 4) Timeout with late completion -> must NOT call LoadNetworkClientAsync!
+            TaskCompletionSource<GameSessionID?> lateTcs = new();
+            JoinStateSnapshot timedOut = coord.TryJoinByCodeCoreAsync(codeStr, _ => lateTcs.Task, _ => { loadCalls++; return Task.CompletedTask; }, TimeSpan.FromMilliseconds(80)).GetAwaiter().GetResult();
+            AssertTrue(timedOut.Phase == JoinPhase.Failed, "Timed out search must fail");
+            GameSessionID fakeId = (GameSessionID)RuntimeHelpers.GetUninitializedObject(typeof(GameSessionID));
+            lateTcs.SetResult(fakeId);
+            Thread.Sleep(30);
+            AssertTrue(loadCalls == 0, "Late search result after timeout must NOT trigger LoadNetworkClientAsync");
+
+            // 5) Double-click single-flight -> at most 1 LoadNetworkClientAsync call!
+            TaskCompletionSource<GameSessionID?> slowValid = new();
+            Task<JoinStateSnapshot> t1 = coord.TryJoinByCodeCoreAsync(codeStr, _ => slowValid.Task, _ => { Interlocked.Increment(ref loadCalls); return Task.CompletedTask; }, TimeSpan.FromSeconds(5));
+            Task<JoinStateSnapshot> t2 = coord.TryJoinByCodeCoreAsync(codeStr, _ => slowValid.Task, _ => { Interlocked.Increment(ref loadCalls); return Task.CompletedTask; }, TimeSpan.FromSeconds(5));
+            slowValid.SetResult(fakeId);
+            Task.WhenAll(t1, t2).GetAwaiter().GetResult();
+            AssertTrue(loadCalls == 1, $"Double-click must produce exactly 1 LoadNetworkClientAsync call, got {loadCalls}");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestInGameSessionPanelLayout()
+    {
+        Grid rootGrid = new()
+        {
+            ColumnDefinitions = ColumnDefinitions.Parse("*,1920,*"),
+            RowDefinitions = RowDefinitions.Parse("*")
+        };
+
+        Border p1 = InGameMenuSessionPanel.CreateSessionPanelControl(out var h1, out var s1, out var d1, out var c1, out var copy1, out var inv1, out _);
+        Border p2 = InGameMenuSessionPanel.CreateSessionPanelControl(out _, out _, out _, out _, out _, out _, out _);
+
+        // Calling PlaceBadgeInRootPanel twice must deduplicate to 1 panel
+        MainMenuUpdateOverlay.PlaceBadgeInRootPanel(rootGrid, p1, InGameMenuSessionPanel.PanelName);
+        MainMenuUpdateOverlay.PlaceBadgeInRootPanel(rootGrid, p2, InGameMenuSessionPanel.PanelName);
+        AssertTrue(rootGrid.Children.Count == 1, $"Expected deduplicated 1 panel, got {rootGrid.Children.Count}");
+
+        rootGrid.Measure(new Size(1920, 1080));
+        rootGrid.Arrange(new Rect(0, 0, 1920, 1080));
+        AssertTrue(p2.Bounds.Width > 0 && p2.Bounds.Height > 0 && p2.Bounds.Width < 500,
+            $"Session panel must be compact non-fullscreen in 1920x1080, got {p2.Bounds}");
+
+        // Verify Client snapshot hides Host code/invite controls
+        HostLobbySnapshot clientSnap = new(1, SessionRole.Client, HostLobbyPhase.Ready, "ClientLobby", true, false, 0, null, "Client", 4, "Verbunden");
+        InGameMenuSessionPanel.ApplySnapshotToControls(clientSnap, h1, s1, d1, c1, copy1, inv1);
+        AssertTrue(!c1.IsVisible && !copy1.IsVisible && !inv1.IsVisible, "Client mode must not require or show Host code/invite controls");
+    }
+
+    public class ConfigurableHostedSessionProxy : DispatchProxy
+    {
+        public bool IsLobby { get; set; }
+        public SessionJoinCode? JoinCode { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null) return null;
+            return targetMethod.Name switch
+            {
+                "get_IsLobby" => IsLobby,
+                "get_JoinCode" => JoinCode,
+                "get_IsDedicated" => false,
+                _ => null
+            };
         }
     }
 

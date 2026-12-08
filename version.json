@@ -1,8 +1,8 @@
 {
   "productName": "Space Engineers 2 Together",
   "assemblyName": "SE2Together",
-  "candidateVersion": "0.1.0-alpha.10",
-  "assemblyVersion": "0.1.0.10",
+  "candidateVersion": "0.1.0-alpha.11",
+  "assemblyVersion": "0.1.0.11",
   "protocolId": "SE2TOGETHER_PROTO_V1",
   "targetGameBuild": "4.1.1.84",
   "packagePrefix": "SE2Together-",

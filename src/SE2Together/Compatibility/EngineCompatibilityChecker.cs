@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Keen.Game2.Client.GameSystems.PlayerControl;
+using Keen.Game2.Client.UI.Menu.InGameMenu;
 using Keen.Game2.Client.UI.Menu.MainMenu;
 using Keen.Game2.Client.WorldObjects.Character;
 using Keen.Game2.Game.RuntimeSystems.GameSessions;
@@ -54,12 +55,15 @@ public static class EngineCompatibilityChecker
         CheckProperty(typeof(GameCoreScene), nameof(GameCoreScene.GameClient), expectedType: null, errors);
         CheckProperty(typeof(IHostedGameSessionProvider), nameof(IHostedGameSessionProvider.HostedGameSession), expectedType: null, errors);
         CheckMethod(typeof(IHostedGameSession), nameof(IHostedGameSession.SetJoinableType), errors);
+        CheckMethod(typeof(IGameSessionsService), nameof(IGameSessionsService.TryFindSessionByCode), errors);
+        CheckMethod(typeof(SessionJoinCode), nameof(SessionJoinCode.TryParse), errors);
         CheckProperty(typeof(WorldSessionComponent), nameof(WorldSessionComponent.OwnedSession), expectedType: null, errors);
         CheckProperty(typeof(UIEngineComponent), nameof(UIEngineComponent.ScreenManager), expectedType: null, errors);
         CheckMethod(typeof(IGameApp), nameof(IGameApp.ExitGame), errors);
-        if (typeof(MainMenuScreen) is null)
+        CheckMethod(typeof(IGameApp), nameof(IGameApp.LoadNetworkClientAsync), errors);
+        if (typeof(MainMenuScreen) is null || typeof(InGameMenuScreen) is null)
         {
-            errors.Add("Missing MainMenuScreen.");
+            errors.Add("Missing MainMenuScreen or InGameMenuScreen.");
         }
 
         TickManagementAdapter tickAdapter = new();

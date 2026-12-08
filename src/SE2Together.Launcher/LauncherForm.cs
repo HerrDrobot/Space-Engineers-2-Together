@@ -191,7 +191,7 @@ public sealed class LauncherForm : Form
         _availableUpdate = null;
         _updateButton.Enabled = false;
 
-        string installedVer = _installRecord?.InstalledVersion ?? "0.1.0-alpha.10";
+        string installedVer = _installRecord?.InstalledVersion ?? "0.1.0-alpha.11";
         UpdateChannel channel = SemVerVersion.ParseChannel(_installRecord?.Channel);
         ResolvedUpdateSource source = UpdateSourceResolver.Resolve(_game2Dir);
 
