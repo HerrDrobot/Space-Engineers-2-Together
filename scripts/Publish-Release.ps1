@@ -129,10 +129,10 @@ $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash
 
 # Produce release/feed manifest with stageOnly = false (keeping manifest.candidate.json untouched as stageOnly = true)
 $pubManifestObj = Get-Content $stageManifestPath -Raw | ConvertFrom-Json
-$pubManifestObj.stageOnly = $false
-$pubManifestObj.gitCommit = $shortCommit
-$pubManifestObj.feedUrl = $feedUrl
-$pubManifestObj.downloadUrl = $downloadUrl
+$pubManifestObj | Add-Member -NotePropertyName "stageOnly" -NotePropertyValue $false -Force
+$pubManifestObj | Add-Member -NotePropertyName "gitCommit" -NotePropertyValue $shortCommit -Force
+$pubManifestObj | Add-Member -NotePropertyName "feedUrl" -NotePropertyValue $feedUrl -Force
+$pubManifestObj | Add-Member -NotePropertyName "downloadUrl" -NotePropertyValue $downloadUrl -Force
 $releaseManifestPath = Join-Path $releaseDir $manifestAssetName
 $channelFeedPath = Join-Path $releaseDir "$Channel.json"
 $pubManifestJson = $pubManifestObj | ConvertTo-Json -Depth 6
