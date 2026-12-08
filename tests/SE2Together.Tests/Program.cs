@@ -1329,11 +1329,7 @@ internal static class Program
         AssertTrue(!c1.IsVisible && !copy1.IsVisible && !inv1.IsVisible, "Client mode must not require or show Host code/invite controls");
     }
 
-    private sealed class FakeGameSessionId : GameSessionID
-    {
-        public override bool Equals(GameSessionID? other) => ReferenceEquals(this, other);
-        public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
-    }
+    private sealed record FakeGameSessionId : GameSessionID;
 
     public class ConfigurableHostedSessionProxy : DispatchProxy
     {
