@@ -105,7 +105,7 @@ public sealed class LauncherForm : Form
             ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat
         };
-        _checkUpdatesButton.Click += async (_, _) => await CheckForUpdatesAsync();
+        _checkUpdatesButton.Click += async (_, _) => await CheckForUpdatesAsync(isManual: true);
 
         _selectFolderButton = new Button
         {
@@ -138,7 +138,7 @@ public sealed class LauncherForm : Form
         Load += async (_, _) =>
         {
             RefreshInstallationState();
-            await CheckForUpdatesAsync();
+            await CheckForUpdatesAsync(isManual: false);
         };
         FormClosing += (_, _) => _updateCts?.Cancel();
     }
@@ -182,7 +182,7 @@ public sealed class LauncherForm : Form
         _playButton.Enabled = validated.HasTogetherInstalled;
     }
 
-    private async Task CheckForUpdatesAsync()
+    private async Task CheckForUpdatesAsync(bool isManual)
     {
         _updateCts?.Cancel();
         _updateCts = new CancellationTokenSource();
@@ -190,14 +190,22 @@ public sealed class LauncherForm : Form
 
         _availableUpdate = null;
         _updateButton.Enabled = false;
+
+        string installedVer = _installRecord?.InstalledVersion ?? "0.1.0-alpha.10";
+        UpdateChannel channel = SemVerVersion.ParseChannel(_installRecord?.Channel);
+        ResolvedUpdateSource source = UpdateSourceResolver.Resolve(_game2Dir);
+
+        if (!isManual && !source.AutoCheckUpdates)
+        {
+            _updateStatusLabel.ForeColor = Color.Khaki;
+            _updateStatusLabel.Text = "Updatestatus: Automatische Updateprüfung deaktiviert (manuell prüfbar).";
+            return;
+        }
+
         _updateStatusLabel.ForeColor = Color.LightSkyBlue;
         _updateStatusLabel.Text = "Updatestatus: Prüfe auf Updates...";
 
-        string installedVer = _installRecord?.InstalledVersion ?? "0.1.0-alpha.4";
-        UpdateChannel channel = SemVerVersion.ParseChannel(_installRecord?.Channel);
-        string? manifestUrl = _installRecord?.UpdateManifestUrl;
-
-        UpdateCheckResult res = await TogetherUpdater.CheckForUpdatesAsync(manifestUrl, installedVer, channel, ct);
+        UpdateCheckResult res = await TogetherUpdater.CheckForUpdatesAsync(source.FeedUrl, installedVer, channel, ct);
         if (IsDisposed) return;
 
         switch (res.Status)

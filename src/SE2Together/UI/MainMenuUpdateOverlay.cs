@@ -55,19 +55,15 @@ public sealed class MainMenuUpdateCoordinator
 
     public static string? ResolveManifestUrl(TogetherConfig config, string pluginDirectory)
     {
-        if (!string.IsNullOrWhiteSpace(config.UpdateRepository))
-        {
-            return config.UpdateRepository;
-        }
-
         string game2Dir = ResolveGame2Directory(pluginDirectory);
-        LocalInstallRecord? installRec = TogetherInstaller.TryLoadInstallRecord(game2Dir);
-        return string.IsNullOrWhiteSpace(installRec?.UpdateManifestUrl) ? null : installRec.UpdateManifestUrl;
+        return UpdateSourceResolver.Resolve(game2Dir, config.UpdateRepository, config.AutoCheckUpdates).FeedUrl;
     }
 
     public static (string? ManifestUrl, bool AutoCheckEnabled) ResolveUpdateSource(TogetherConfig config, string pluginDirectory)
     {
-        return (ResolveManifestUrl(config, pluginDirectory), config.AutoCheckUpdates);
+        string game2Dir = ResolveGame2Directory(pluginDirectory);
+        ResolvedUpdateSource resolved = UpdateSourceResolver.Resolve(game2Dir, config.UpdateRepository, config.AutoCheckUpdates);
+        return (resolved.FeedUrl, resolved.AutoCheckUpdates);
     }
 
     public long RegisterOpenMenu(Action<UpdateCheckResult> uiUpdater)

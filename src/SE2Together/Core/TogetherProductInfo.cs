@@ -20,8 +20,8 @@ public static class TogetherProductInfo
     public const string ProtocolId = ReleaseManifest.ExpectedProtocolId;
     public const string ExpectedGameBuild = ReleaseManifest.ExpectedGameBuild;
 
-    public const string CandidateVersion = "0.1.0-alpha.9";
-    public const string NumericAssemblyVersion = "0.1.0.9";
+    public const string CandidateVersion = "0.1.0-alpha.10";
+    public const string NumericAssemblyVersion = "0.1.0.10";
 
     public static string GetInformationalVersion()
     {

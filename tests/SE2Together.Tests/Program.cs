@@ -70,6 +70,7 @@ internal static class Program
         RunTest("MainMenuCoordinator_ResolvesGame2AndManifest_RetriesAfterError_AndIgnoresStale", TestMainMenuCoordinatorAndRetries);
         RunTest("MainMenuOverlay_GridPlacement_Spans1920Viewport", TestMainMenuGridPlacement);
         RunTest("Distribution_FeedWiring_AutoCheck_DowngradeGuard_AndRealHttpRedirect404", TestFeedWiringAndRealHttpRedirect);
+        RunTest("Distribution_LauncherAndMainMenu_SharedSourceAndAutoCheckCounter", TestLauncherAndMainMenuAutoCheckCounter);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -102,8 +103,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.9", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.9", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.10", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.10", "Unexpected NumericAssemblyVersion");
         AssertTrue(TogetherProductInfo.ExpectedGameBuild == ReleaseManifest.ExpectedGameBuild, "ExpectedGameBuild must match ReleaseManifest.ExpectedGameBuild");
         AssertTrue(ReleaseManifest.ExpectedGameBuild == "4.1.1.84", "Target game build must be 4.1.1.84");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
@@ -1111,6 +1112,78 @@ internal static class Program
         finally
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void TestLauncherAndMainMenuAutoCheckCounter()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "SE2Together_AutoCheckTest_" + Guid.NewGuid().ToString("N"));
+        string game2 = Path.Combine(root, "Game2");
+        string pluginDir = TogetherInstaller.GetPluginDirectory(game2);
+        try
+        {
+            Directory.CreateDirectory(pluginDir);
+
+            // Persist together_install.json with FeedUrl AND together_config.json with AutoCheckUpdates=false
+            string installFeed = "https://feed.example.test/updates/alpha.json";
+            File.WriteAllText(
+                Path.Combine(pluginDir, TogetherInstaller.InstallRecordFileName),
+                JsonSerializer.Serialize(new LocalInstallRecord
+                {
+                    ProductId = ReleaseManifest.ExpectedProductId,
+                    InstalledVersion = "0.1.0-alpha.10",
+                    UpdateManifestUrl = installFeed
+                }, ReleaseManifest.JsonOptions));
+
+            string configPath = Path.Combine(pluginDir, TogetherProductInfo.ConfigFileName);
+            File.WriteAllText(configPath, "{\"MaxPlayers\":4,\"AutoCheckUpdates\":false,\"UpdateRepository\":\"\"}");
+
+            CountingHttpHandler counter = new();
+            using HttpClient countingClient = new(counter);
+
+            // 1) Automatic Launcher startup check with AutoCheckUpdates=false -> 0 HTTP requests!
+            UpdateCheckResult autoRes = UpdateSourceResolver.ExecuteConfiguredCheckAsync(
+                game2, "0.1.0-alpha.10", UpdateChannel.Alpha, isManual: false, CancellationToken.None, countingClient)
+                .GetAwaiter().GetResult();
+            AssertTrue(counter.RequestCount == 0, $"AutoCheckUpdates=false must make 0 HTTP requests on startup, got {counter.RequestCount}");
+            AssertTrue(autoRes.Message.Contains("deaktiviert", StringComparison.OrdinalIgnoreCase), "Expected disabled auto-check message");
+
+            // 2) Manual check button -> 1 HTTP request to the exact effective feed URL!
+            _ = UpdateSourceResolver.ExecuteConfiguredCheckAsync(
+                game2, "0.1.0-alpha.10", UpdateChannel.Alpha, isManual: true, CancellationToken.None, countingClient)
+                .GetAwaiter().GetResult();
+            AssertTrue(counter.RequestCount == 1, $"Manual check must make 1 HTTP request, got {counter.RequestCount}");
+            AssertTrue(counter.LastUri?.ToString() == installFeed, $"Expected request to '{installFeed}', got '{counter.LastUri}'");
+
+            // 3) Both Launcher (UpdateSourceResolver.Resolve) and MainMenu (MainMenuUpdateCoordinator.ResolveUpdateSource)
+            //    must select the same URL when UpdateRepository is empty vs set.
+            TogetherConfig cfgEmpty = TogetherConfig.LoadOrCreate(pluginDir);
+            AssertTrue(!cfgEmpty.AutoCheckUpdates, "Existing AutoCheckUpdates=false must be preserved on LoadOrCreate");
+            AssertTrue(UpdateSourceResolver.Resolve(game2).FeedUrl == installFeed, "Launcher must use install feed");
+            AssertTrue(MainMenuUpdateCoordinator.ResolveUpdateSource(cfgEmpty, pluginDir).ManifestUrl == installFeed, "MainMenu must use install feed");
+
+            string customFeed = "https://custom.example.test/updates/alpha.json";
+            File.WriteAllText(configPath, $"{{\"MaxPlayers\":4,\"AutoCheckUpdates\":false,\"UpdateRepository\":\"{customFeed}\"}}");
+            TogetherConfig cfgCustom = TogetherConfig.LoadOrCreate(pluginDir);
+            AssertTrue(UpdateSourceResolver.Resolve(game2).FeedUrl == customFeed, "Launcher must prefer custom UpdateRepository");
+            AssertTrue(MainMenuUpdateCoordinator.ResolveUpdateSource(cfgCustom, pluginDir).ManifestUrl == customFeed, "MainMenu must prefer custom UpdateRepository");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class CountingHttpHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        public Uri? LastUri { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            LastUri = request.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
     }
 
