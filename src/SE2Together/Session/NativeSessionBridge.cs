@@ -649,7 +649,7 @@ public sealed class NativeSessionBridge : IDisposable
         if (handler is not null)
         {
             // Invoke outside lock via threadpool or directly? Snapshot is immutable; invoke safely via ThreadPool to prevent UI lock inversion.
-            ThreadPool.QueueUserWorkItem(_ => handler.Invoke(snapshot));
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => handler.Invoke(snapshot));
         }
     }
 

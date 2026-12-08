@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
@@ -237,7 +238,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
 
             if (_sessionsService is null)
             {
-                _sessionsService = engineEntity.TryGet<IGameSessionsService>();
+                _sessionsService = engineEntity.Components.OfType<IGameSessionsService>().FirstOrDefault();
             }
         }
         catch (Exception ex)
@@ -544,7 +545,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
 
         if (_coreScene is not null)
         {
-            _sessionsService = _coreScene.Engine?.TryGet<IGameSessionsService>();
+            _sessionsService = _coreScene.Engine?.Components.OfType<IGameSessionsService>().FirstOrDefault();
             if (_sessionsService is null)
             {
                 _coreScene.ForEach<IGameSessionsService>(svc => _sessionsService = svc);
