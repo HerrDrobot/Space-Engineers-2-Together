@@ -19,21 +19,33 @@ using SE2Together.Distribution;
 
 namespace SE2Together.UI;
 
+public sealed record MainMenuAttemptResult(
+    bool ShutdownInitiated,
+    string StatusText,
+    bool ButtonShouldBeEnabled);
+
 /// <summary>
 /// Testable state coordinator for MainMenu update status, delayed check arrival,
-/// menu generation invalidation, and Game2/manifest resolution.
+/// menu generation invalidation, retryable update attempts, and Game2/manifest resolution.
 /// </summary>
 public sealed class MainMenuUpdateCoordinator
 {
     private readonly object _gate = new();
     private long _menuGeneration;
     private bool _disposed;
+    private bool _attemptInProgress;
+    private bool _shutdownInitiated;
     private UpdateCheckResult? _latestCheck;
     private Action<UpdateCheckResult>? _activeUiUpdater;
 
     public UpdateCheckResult? LatestCheck
     {
         get { lock (_gate) { return _latestCheck; } }
+    }
+
+    public bool IsAttemptInProgress
+    {
+        get { lock (_gate) { return _attemptInProgress; } }
     }
 
     public static string ResolveGame2Directory(string pluginDirectory)
@@ -110,6 +122,40 @@ public sealed class MainMenuUpdateCoordinator
         }
     }
 
+    public bool TryBeginUpdateAttempt(long expectedMenuGeneration)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _menuGeneration != expectedMenuGeneration || _attemptInProgress || _shutdownInitiated)
+            {
+                return false;
+            }
+
+            _attemptInProgress = true;
+            return true;
+        }
+    }
+
+    public MainMenuAttemptResult CompleteUpdateAttempt(
+        long expectedMenuGeneration,
+        bool shutdownInitiated,
+        string statusText)
+    {
+        lock (_gate)
+        {
+            if (shutdownInitiated)
+            {
+                _shutdownInitiated = true;
+                _attemptInProgress = true;
+                return new MainMenuAttemptResult(true, statusText, ButtonShouldBeEnabled: false);
+            }
+
+            _attemptInProgress = false;
+            bool menuStillValid = !_disposed && _menuGeneration == expectedMenuGeneration;
+            return new MainMenuAttemptResult(false, statusText, ButtonShouldBeEnabled: menuStillValid);
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -127,7 +173,7 @@ public sealed class MainMenuUpdateCoordinator
 /// </summary>
 public sealed class MainMenuUpdateOverlay : IDisposable
 {
-    private const string BadgeName = "SE2Together_UpdateBadge";
+    public const string BadgeName = "SE2Together_UpdateBadge";
 
     private readonly TogetherConfig _config;
     private readonly TogetherLogger _logger;
@@ -138,7 +184,6 @@ public sealed class MainMenuUpdateOverlay : IDisposable
     private UIEngineComponent? _uiEngine;
     private GameCoreScene? _coreScene;
     private IGameApp? _gameApp;
-    private bool _updateInProgress;
     private int _disposed;
 
     public MainMenuUpdateCoordinator Coordinator => _coordinator;
@@ -226,14 +271,8 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         }
     }
 
-    private void AttachPanelToMainMenu(MainMenuScreen mainMenu)
+    public static void PlaceBadgeInRootPanel(Panel rootPanel, Control badge)
     {
-        if (mainMenu.Content is not Panel rootPanel)
-        {
-            return;
-        }
-
-        // Prevent duplicate badges on the same MainMenuScreen
         for (int i = rootPanel.Children.Count - 1; i >= 0; i--)
         {
             if (rootPanel.Children[i] is Border existing && existing.Name == BadgeName)
@@ -242,6 +281,21 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             }
         }
 
+        if (rootPanel is Grid rootGrid)
+        {
+            int colCount = Math.Max(1, rootGrid.ColumnDefinitions.Count);
+            int rowCount = Math.Max(1, rootGrid.RowDefinitions.Count);
+            Grid.SetColumn(badge, 0);
+            Grid.SetColumnSpan(badge, colCount);
+            Grid.SetRow(badge, 0);
+            Grid.SetRowSpan(badge, rowCount);
+        }
+
+        rootPanel.Children.Add(badge);
+    }
+
+    public static Border CreateUpdateBadgeControl(out TextBlock statusBlock, out Button updateBtn)
+    {
         StackPanel stack = new()
         {
             Spacing = 4
@@ -255,7 +309,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             FontWeight = FontWeight.SemiBold
         });
 
-        TextBlock statusBlock = new()
+        statusBlock = new TextBlock
         {
             Text = "Updateprüfung läuft...",
             Foreground = Brushes.LightGray,
@@ -263,7 +317,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         };
         stack.Children.Add(statusBlock);
 
-        Button updateBtn = new()
+        updateBtn = new Button
         {
             Content = "Aktualisieren und neu starten",
             HorizontalAlignment = HorizontalAlignment.Left,
@@ -273,30 +327,7 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         };
         stack.Children.Add(updateBtn);
 
-        ReleaseManifest? pendingManifest = null;
-        updateBtn.Click += async (_, _) =>
-        {
-            if (_updateInProgress || pendingManifest is null)
-            {
-                return;
-            }
-            _updateInProgress = true;
-            updateBtn.IsEnabled = false;
-            statusBlock.Text = $"Lade {pendingManifest.Version}...";
-
-            try
-            {
-                await ExecuteOrderedUpdateAndRestartAsync(pendingManifest, statusBlock);
-            }
-            catch (Exception ex)
-            {
-                _updateInProgress = false;
-                updateBtn.IsEnabled = true;
-                statusBlock.Text = $"Update fehlgeschlagen: {ex.Message}";
-            }
-        };
-
-        Border badge = new()
+        return new Border
         {
             Name = BadgeName,
             Background = new SolidColorBrush(Color.FromArgb(190, 18, 22, 30)),
@@ -309,10 +340,57 @@ public sealed class MainMenuUpdateOverlay : IDisposable
             VerticalAlignment = VerticalAlignment.Bottom,
             Child = stack
         };
+    }
 
-        rootPanel.Children.Add(badge);
+    private void AttachPanelToMainMenu(MainMenuScreen mainMenu)
+    {
+        if (mainMenu.Content is not Panel rootPanel)
+        {
+            return;
+        }
 
+        Border badge = CreateUpdateBadgeControl(out TextBlock statusBlock, out Button updateBtn);
+        PlaceBadgeInRootPanel(rootPanel, badge);
+
+        ReleaseManifest? pendingManifest = null;
         long menuGen = 0;
+
+        updateBtn.Click += async (_, _) =>
+        {
+            if (pendingManifest is null || !_coordinator.TryBeginUpdateAttempt(menuGen))
+            {
+                return;
+            }
+
+            updateBtn.IsEnabled = false;
+            statusBlock.Text = $"Lade {pendingManifest.Version}...";
+
+            MainMenuAttemptResult attemptResult = await ExecuteOrderedUpdateAndRestartCoreAsync(
+                menuGen,
+                pendingManifest,
+                () => _coreScene?.GameServer is not null || _coreScene?.GameClient is not null,
+                _pluginDirectory,
+                () => TogetherUpdater.DownloadAndVerifyPackageAsync(
+                    pendingManifest,
+                    _cts.Token,
+                    installedGameBuild: TogetherProductInfo.ExpectedGameBuild),
+                (launcherExe, pid, stagedZip, game2Dir, launcherDir, manifest) =>
+                    ExternalUpdateHelper.TrySpawnExternalApply(launcherExe, pid, stagedZip, game2Dir, launcherDir, manifest, "game"),
+                () => ResolveGameApp()?.ExitGame(),
+                _coordinator).ConfigureAwait(false);
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_coordinator.IsMenuGenerationCurrent(menuGen))
+                {
+                    return;
+                }
+
+                statusBlock.Text = attemptResult.StatusText;
+                updateBtn.IsEnabled = attemptResult.ButtonShouldBeEnabled;
+            });
+        };
+
         menuGen = _coordinator.RegisterOpenMenu(result =>
         {
             Dispatcher.UIThread.Post(() =>
@@ -327,6 +405,84 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         });
 
         mainMenu.OnDisposing += _ => _coordinator.InvalidateOpenMenu(menuGen);
+    }
+
+    internal static async Task<MainMenuAttemptResult> ExecuteOrderedUpdateAndRestartCoreAsync(
+        long menuGen,
+        ReleaseManifest manifest,
+        Func<bool> isWorldLoaded,
+        string pluginDirectory,
+        Func<Task<UpdateDownloadResult>> downloadFunc,
+        Func<string, int, string, string, string, ReleaseManifest, bool> spawnHelperFunc,
+        Action invokeExitGame,
+        MainMenuUpdateCoordinator coordinator)
+    {
+        string? downloadedZip = null;
+        bool shutdownInitiated = false;
+        string finalStatus;
+
+        try
+        {
+            if (isWorldLoaded())
+            {
+                finalStatus = "Bitte zuerst die laufende Welt verlassen.";
+            }
+            else
+            {
+                UpdateDownloadResult dl = await downloadFunc().ConfigureAwait(false);
+                if (!dl.Success || string.IsNullOrEmpty(dl.StagedZipPath))
+                {
+                    finalStatus = dl.Message;
+                }
+                else
+                {
+                    downloadedZip = dl.StagedZipPath;
+                    string game2Dir = MainMenuUpdateCoordinator.ResolveGame2Directory(pluginDirectory);
+                    LocalInstallRecord? rec = TogetherInstaller.TryLoadInstallRecord(game2Dir);
+                    string launcherDir = rec?.LauncherDir ?? TogetherInstaller.GetDefaultLauncherDirectory();
+                    string launcherExe = rec?.LauncherExePath ?? Path.Combine(launcherDir, "SE2Together.Launcher.exe");
+
+                    if (!File.Exists(launcherExe))
+                    {
+                        finalStatus = "Together-Launcher nicht gefunden; bitte Setup erneut ausführen.";
+                    }
+                    else if (!spawnHelperFunc(launcherExe, Environment.ProcessId, downloadedZip, game2Dir, launcherDir, manifest))
+                    {
+                        finalStatus = "Externer Updatehelfer konnte nicht gestartet werden.";
+                    }
+                    else
+                    {
+                        shutdownInitiated = true;
+                        downloadedZip = null; // Ownership transferred to external update helper.
+                        finalStatus = "Spiel wird für Update geordnet beendet...";
+                        Dispatcher.UIThread.Post(invokeExitGame);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            finalStatus = $"Update fehlgeschlagen: {ex.Message}";
+        }
+        finally
+        {
+            if (!shutdownInitiated && !string.IsNullOrEmpty(downloadedZip))
+            {
+                try
+                {
+                    if (File.Exists(downloadedZip))
+                    {
+                        File.Delete(downloadedZip);
+                    }
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+
+        return coordinator.CompleteUpdateAttempt(menuGen, shutdownInitiated, finalStatus);
     }
 
     private static void ApplyCheckResultToControls(
@@ -347,62 +503,6 @@ public sealed class MainMenuUpdateOverlay : IDisposable
         statusBlock.Foreground = hasUpdate ? Brushes.Cyan : Brushes.LightGray;
         updateBtn.IsVisible = hasUpdate;
         updateBtn.IsEnabled = hasUpdate;
-    }
-
-    private async Task ExecuteOrderedUpdateAndRestartAsync(ReleaseManifest manifest, TextBlock statusBlock)
-    {
-        if (_coreScene?.GameServer is not null || _coreScene?.GameClient is not null)
-        {
-            Dispatcher.UIThread.Post(() => statusBlock.Text = "Bitte zuerst die laufende Welt verlassen.");
-            _updateInProgress = false;
-            return;
-        }
-
-        string game2Dir = MainMenuUpdateCoordinator.ResolveGame2Directory(_pluginDirectory);
-        UpdateDownloadResult dl = await TogetherUpdater.DownloadAndVerifyPackageAsync(
-            manifest,
-            _cts.Token,
-            installedGameBuild: TogetherProductInfo.ExpectedGameBuild).ConfigureAwait(false);
-
-        if (!dl.Success || string.IsNullOrEmpty(dl.StagedZipPath))
-        {
-            Dispatcher.UIThread.Post(() => statusBlock.Text = dl.Message);
-            _updateInProgress = false;
-            return;
-        }
-
-        LocalInstallRecord? rec = TogetherInstaller.TryLoadInstallRecord(game2Dir);
-        string launcherDir = rec?.LauncherDir ?? TogetherInstaller.GetDefaultLauncherDirectory();
-        string launcherExe = rec?.LauncherExePath ?? Path.Combine(launcherDir, "SE2Together.Launcher.exe");
-
-        if (!File.Exists(launcherExe))
-        {
-            Dispatcher.UIThread.Post(() => statusBlock.Text = "Together-Launcher nicht gefunden; bitte Setup erneut ausführen.");
-            _updateInProgress = false;
-            return;
-        }
-
-        bool spawned = ExternalUpdateHelper.TrySpawnExternalApply(
-            launcherExe,
-            Environment.ProcessId,
-            dl.StagedZipPath,
-            game2Dir,
-            launcherDir,
-            manifest,
-            restartTarget: "game");
-
-        if (!spawned)
-        {
-            Dispatcher.UIThread.Post(() => statusBlock.Text = "Externer Updatehelfer konnte nicht gestartet werden.");
-            _updateInProgress = false;
-            return;
-        }
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            statusBlock.Text = "Spiel wird für Update geordnet beendet...";
-            ResolveGameApp()?.ExitGame();
-        });
     }
 
     private IGameApp? ResolveGameApp()

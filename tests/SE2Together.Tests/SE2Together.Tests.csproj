@@ -56,5 +56,13 @@
       <HintPath>$(SE2GameDir)\SpaceEngineers2.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Avalonia.Base">
+      <HintPath>$(SE2GameDir)\Avalonia.Base.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Avalonia.Controls">
+      <HintPath>$(SE2GameDir)\Avalonia.Controls.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 </Project>

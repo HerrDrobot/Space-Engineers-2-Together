@@ -127,7 +127,8 @@ public static class TogetherInstaller
         bool createShortcuts = true,
         bool allowSelfLauncherOverwrite = true,
         Action<int>? onFileSwappedTestHook = null,
-        Action<string>? onRollbackTargetTestHook = null)
+        Action<string>? onRollbackTargetTestHook = null,
+        Action? onAfterRecordWriteTestHook = null)
     {
         if (!SteamGameLocator.TryValidateGame2Directory(game2Dir, "Zielprüfung", out GameInstallationCandidate? game) || game is null)
         {
@@ -170,6 +171,7 @@ public static class TogetherInstaller
 
             List<string> createdTargets = new();
             List<(string Target, string Backup)> backups = new();
+            List<string> pendingTempFiles = new();
             int swapCount = 0;
 
             try
@@ -271,7 +273,7 @@ public static class TogetherInstaller
                 // Execute planned swaps
                 foreach ((string src, string dst, string backupKey) in plannedSwaps)
                 {
-                    SwapFileWithBackup(src, dst, backupRootDir, backupKey, backups, createdTargets);
+                    SwapFileWithBackup(src, dst, backupRootDir, backupKey, backups, createdTargets, pendingTempFiles);
                     swapCount++;
                     onFileSwappedTestHook?.Invoke(swapCount);
                 }
@@ -309,12 +311,16 @@ public static class TogetherInstaller
                 };
 
                 string tempRecordPath = Path.Combine(pluginDir, $".{InstallRecordFileName}.{Guid.NewGuid():N}.tmp");
+                pendingTempFiles.Add(tempRecordPath);
                 File.WriteAllText(tempRecordPath, JsonSerializer.Serialize(record, ReleaseManifest.JsonOptions));
                 if (!File.Exists(recordPath))
                 {
                     createdTargets.Add(recordPath);
                 }
                 File.Move(tempRecordPath, recordPath, overwrite: true);
+                pendingTempFiles.Remove(tempRecordPath);
+
+                onAfterRecordWriteTestHook?.Invoke();
 
                 if (createShortcuts && OperatingSystem.IsWindows() && File.Exists(record.LauncherExePath))
                 {
@@ -341,6 +347,10 @@ public static class TogetherInstaller
             }
             finally
             {
+                foreach (string tmpFile in pendingTempFiles)
+                {
+                    try { if (File.Exists(tmpFile)) File.Delete(tmpFile); } catch { }
+                }
                 TryDeleteDirectory(tempExtractDir);
             }
         }
@@ -378,11 +388,14 @@ public static class TogetherInstaller
                 return new InstallOperationResult(false, "Ein anderer Installations- oder Updatevorgang läuft bereits.", null);
             }
 
-            string pluginDir = GetPluginDirectory(game2Dir);
-            LocalInstallRecord? record = TryLoadInstallRecord(game2Dir);
-            string launcherDir = launcherDirOverride ?? record?.LauncherDir ?? GetDefaultLauncherDirectory();
+            string fullGame2Dir = Path.GetFullPath(game2Dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string pluginDir = GetPluginDirectory(fullGame2Dir);
+            string fullPluginDir = Path.GetFullPath(pluginDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            LocalInstallRecord? record = TryLoadInstallRecord(fullGame2Dir);
+            string authoritativeLauncherDir = Path.GetFullPath(launcherDirOverride ?? GetDefaultLauncherDirectory())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-            // 1) Validate record & build explicit safe deletion list BEFORE deleting anything!
+            // 1) Validate record, installation roots, and explicit safe deletion list BEFORE deleting anything!
             List<string> filesToDelete = new();
 
             if (record is not null)
@@ -392,13 +405,31 @@ public static class TogetherInstaller
                     return new InstallOperationResult(false, $"Ungültige Produktkennung im Installationsdatensatz ('{record.ProductId}'); Deinstallation abgebrochen.", null);
                 }
 
+                if (!string.IsNullOrWhiteSpace(record.Game2Dir) &&
+                    !string.Equals(Path.GetFullPath(record.Game2Dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), fullGame2Dir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new InstallOperationResult(false, $"Installationsdatensatz gehört zu einem anderen Spielverzeichnis ('{record.Game2Dir}'); Deinstallation abgebrochen.", null);
+                }
+
+                if (!string.IsNullOrWhiteSpace(record.PluginDir) &&
+                    !string.Equals(Path.GetFullPath(record.PluginDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), fullPluginDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new InstallOperationResult(false, $"Installationsdatensatz verweist auf ein fremdes Pluginverzeichnis ('{record.PluginDir}'); Deinstallation abgebrochen.", null);
+                }
+
+                if (!string.IsNullOrWhiteSpace(record.LauncherDir) &&
+                    !string.Equals(Path.GetFullPath(record.LauncherDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), authoritativeLauncherDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new InstallOperationResult(false, $"Installationsdatensatz verweist auf eine unzulässige Launcherwurzel ('{record.LauncherDir}'); Deinstallation abgebrochen.", null);
+                }
+
                 foreach (string rel in record.OwnedPluginFiles)
                 {
                     if (string.Equals(rel, ConfigFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
-                    if (!TryResolveSafeChildPath(pluginDir, rel, out string safePath))
+                    if (!TryResolveSafeChildPath(fullPluginDir, rel, out string safePath))
                     {
                         return new InstallOperationResult(false, $"Ungültiger Plugin-Dateipfad im Installationsdatensatz ('{rel}'); Deinstallation abgebrochen.", null);
                     }
@@ -407,7 +438,7 @@ public static class TogetherInstaller
 
                 foreach (string rel in record.OwnedLauncherFiles)
                 {
-                    if (!TryResolveSafeChildPath(launcherDir, rel, out string safePath))
+                    if (!TryResolveSafeChildPath(authoritativeLauncherDir, rel, out string safePath))
                     {
                         return new InstallOperationResult(false, $"Ungültiger Launcher-Dateipfad im Installationsdatensatz ('{rel}'); Deinstallation abgebrochen.", null);
                     }
@@ -418,13 +449,13 @@ public static class TogetherInstaller
             // Always include known core Together-owned files inside their validated roots
             foreach (string knownPluginFile in new[] { "SE2Together.dll", "SE2Together.Distribution.dll", "SE2Together.pdb", "Start-SE2Together.bat", "SE2Together.log", InstallRecordFileName })
             {
-                if (TryResolveSafeChildPath(pluginDir, knownPluginFile, out string safePath))
+                if (TryResolveSafeChildPath(fullPluginDir, knownPluginFile, out string safePath))
                 {
                     filesToDelete.Add(safePath);
                 }
             }
 
-            if (TryResolveSafeChildPath(launcherDir, "SE2Together.Launcher.exe", out string launcherExe))
+            if (TryResolveSafeChildPath(authoritativeLauncherDir, "SE2Together.Launcher.exe", out string launcherExe))
             {
                 filesToDelete.Add(launcherExe);
             }
@@ -449,8 +480,8 @@ public static class TogetherInstaller
             }
 
             // Remove directories ONLY if completely empty (never delete foreign files or subfolders)
-            DeleteDirectoryIfEmpty(pluginDir);
-            DeleteDirectoryIfEmpty(launcherDir);
+            DeleteDirectoryIfEmpty(fullPluginDir);
+            DeleteDirectoryIfEmpty(authoritativeLauncherDir);
 
             if (removeShortcuts && OperatingSystem.IsWindows())
             {
@@ -485,7 +516,8 @@ public static class TogetherInstaller
         string backupRoot,
         string backupKey,
         List<(string Target, string Backup)> backups,
-        List<string> createdTargets)
+        List<string> createdTargets,
+        List<string> pendingTempFiles)
     {
         string? dstParent = Path.GetDirectoryName(dstFile);
         if (!string.IsNullOrEmpty(dstParent))
@@ -510,8 +542,10 @@ public static class TogetherInstaller
         }
 
         string tempDst = Path.Combine(dstParent ?? Path.GetTempPath(), $".{Path.GetFileName(dstFile)}.{Guid.NewGuid():N}.tmp");
+        pendingTempFiles.Add(tempDst);
         File.Copy(srcFile, tempDst, overwrite: true);
         File.Move(tempDst, dstFile, overwrite: true);
+        pendingTempFiles.Remove(tempDst);
     }
 
     private sealed record RollbackResult(bool Complete, IReadOnlyList<string> FailedTargets);

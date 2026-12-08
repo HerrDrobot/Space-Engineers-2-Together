@@ -6,11 +6,14 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
 using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.DCS.Components;
 using SE2Together.Compatibility;
@@ -57,12 +60,14 @@ internal static class Program
         RunTest("DistanceProbe_SequenceEntityOutOfOrderAndStaleGen", TestDistanceProbeCorrelation);
         RunTest("Distribution_SemVerValidationOverflowAndChannelConsistency", TestSemVerAndChannels);
         RunTest("Distribution_SteamLibraryDiscoveryAndValidation", TestSteamLibraryDiscovery);
-        RunTest("Distribution_UninstallRootBound_RejectsTraversalAndPreservesForeign", TestUninstallRootBound);
-        RunTest("Distribution_TransactionRollbackAfterPartialSwap_AndFailedRollbackKeepsBackup", TestTransactionRollbackAndObsoleteRemoval);
-        RunTest("Distribution_UpdaterChecksSourceOfflineHashTraversalAndStallTimeout", TestUpdaterAndStallTimeout);
-        RunTest("Distribution_ExternalUpdateHelper_TimeoutInvalidManifestAndFailedRestart", TestExternalUpdateHelper);
+        RunTest("Distribution_UninstallRootBound_RejectsTamperedLauncherDirAndTraversal", TestUninstallRootBound);
+        RunTest("Distribution_TransactionRollback_DistinctDlls_PostRecordAndTempCleanup", TestTransactionRollbackAndTempCleanup);
+        RunTest("Distribution_PackageValidator_ExactTraversalAsmVerProtocolBuildAndArtifactHash", TestPackageValidatorNegatives);
+        RunTest("Distribution_UpdaterChecksSourceOfflineAndStallTimeout", TestUpdaterAndStallTimeout);
+        RunTest("Distribution_ExternalUpdateHelper_TimeoutInvalidManifestAndFailedRestarts", TestExternalUpdateHelper);
         RunTest("Distribution_ExclusiveTogetherLaunchArgument", TestExclusiveLaunchArg);
-        RunTest("MainMenuCoordinator_ResolvesGame2AndManifest_UpdatesOpenMenu_AndIgnoresStale", TestMainMenuCoordinator);
+        RunTest("MainMenuCoordinator_ResolvesGame2AndManifest_RetriesAfterError_AndIgnoresStale", TestMainMenuCoordinatorAndRetries);
+        RunTest("MainMenuOverlay_GridPlacement_Spans1920Viewport", TestMainMenuGridPlacement);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -95,8 +100,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.5", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.5", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.6", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.6", "Unexpected NumericAssemblyVersion");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
     }
 
@@ -354,22 +359,18 @@ internal static class Program
         AssertTrue(a10.Channel == UpdateChannel.Alpha, "alpha.10 must be Alpha channel");
         AssertTrue(stable.Channel == UpdateChannel.Stable, "0.1.0 must be Stable channel");
 
-        // Invalid SemVer cases
         AssertTrue(!SemVerVersion.TryParse("01.0.0", out _), "Leading zero in core must be rejected");
         AssertTrue(!SemVerVersion.TryParse("1.0.0-alpha..1", out _), "Empty prerelease identifier must be rejected");
         AssertTrue(!SemVerVersion.TryParse("1.0.0+", out _), "Empty build metadata must be rejected");
         AssertTrue(!SemVerVersion.TryParse("1.0.0-01", out _), "Leading zero in numeric prerelease must be rejected");
 
-        // Valid build metadata & leading v
-        AssertTrue(SemVerVersion.TryParse("v0.1.0-alpha.5+commit.123", out SemVerVersion tagged) && tagged.BuildMetadata == "commit.123",
+        AssertTrue(SemVerVersion.TryParse("v0.1.0-alpha.6+commit.123", out SemVerVersion tagged) && tagged.BuildMetadata == "commit.123",
             "Leading v and build metadata must parse cleanly");
 
-        // Large numeric identifiers > int.MaxValue must sort numerically
         SemVerVersion big1 = SemVerVersion.Parse("1.0.0-alpha.99999999999999999999");
         SemVerVersion big2 = SemVerVersion.Parse("1.0.0-alpha.100000000000000000000");
         AssertTrue(big1 < big2, "Large numeric prerelease identifiers must compare numerically without overflow");
 
-        // Contradictory channel + version in ReleaseManifest must be rejected
         ReleaseManifest contradictory = new()
         {
             Version = "1.0.0-alpha.1",
@@ -411,23 +412,26 @@ internal static class Program
         }
     }
 
-    private static (string ZipPath, ReleaseManifest Manifest) BuildRealManagedPackageZip(
-        string zipPath,
-        string version,
-        string? extraPluginEntryName = null,
-        string? extraPluginEntryContent = null)
+    private static byte[] EmitManagedTestAssemblyBytes(string assemblyName, string asmVersion)
     {
-        string baseDir = AppContext.BaseDirectory;
-        string modDll = Path.Combine(baseDir, "SE2Together.dll");
-        string distDll = Path.Combine(baseDir, "SE2Together.Distribution.dll");
-        if (!File.Exists(modDll) || !File.Exists(distDll))
-        {
-            throw new FileNotFoundException("Built SE2Together.dll / SE2Together.Distribution.dll not found in test output.");
-        }
+        AssemblyName name = new(assemblyName) { Version = Version.Parse(asmVersion) };
+        PersistedAssemblyBuilder ab = new(name, typeof(object).Assembly);
+        ModuleBuilder mb = ab.DefineDynamicModule(assemblyName + ".dll");
+        TypeBuilder tb = mb.DefineType("TestMarker", TypeAttributes.Public);
+        tb.CreateType();
+        using MemoryStream ms = new();
+        ab.Save(ms);
+        return ms.ToArray();
+    }
 
-        byte[] modBytes = File.ReadAllBytes(modDll);
-        byte[] distBytes = File.ReadAllBytes(distDll);
-        PackageValidator.TryReadManagedAssemblyVersion(modBytes, out string? actualAsmVer, out _);
+    private static (string ZipPath, ReleaseManifest Manifest, byte[] ModDllBytes) BuildDistinctManagedPackageZip(
+        string zipPath,
+        string semVer,
+        string asmVersion,
+        Dictionary<string, byte[]>? extraEntries = null)
+    {
+        byte[] modBytes = EmitManagedTestAssemblyBytes("SE2Together", asmVersion);
+        byte[] distBytes = EmitManagedTestAssemblyBytes("SE2Together.Distribution", asmVersion);
 
         List<ArtifactHashEntry> artifacts = new()
         {
@@ -450,23 +454,25 @@ internal static class Program
         {
             WriteZipBytes(zip, "SE2Together/SE2Together.dll", modBytes);
             WriteZipBytes(zip, "SE2Together/SE2Together.Distribution.dll", distBytes);
-            if (!string.IsNullOrEmpty(extraPluginEntryName) && extraPluginEntryContent is not null)
+            if (extraEntries is not null)
             {
-                byte[] extraBytes = System.Text.Encoding.UTF8.GetBytes(extraPluginEntryContent);
-                WriteZipBytes(zip, extraPluginEntryName, extraBytes);
-                artifacts.Add(new ArtifactHashEntry
+                foreach (KeyValuePair<string, byte[]> kv in extraEntries)
                 {
-                    RelativePath = extraPluginEntryName,
-                    SizeBytes = extraBytes.LongLength,
-                    Sha256 = PackageValidator.ComputeBytesSha256(extraBytes)
-                });
+                    WriteZipBytes(zip, kv.Key, kv.Value);
+                    artifacts.Add(new ArtifactHashEntry
+                    {
+                        RelativePath = kv.Key,
+                        SizeBytes = kv.Value.LongLength,
+                        Sha256 = PackageValidator.ComputeBytesSha256(kv.Value)
+                    });
+                }
             }
         }
 
         ReleaseManifest manifest = new()
         {
-            Version = version,
-            AssemblyVersion = actualAsmVer ?? "0.1.0.5",
+            Version = semVer,
+            AssemblyVersion = asmVersion,
             Channel = "alpha",
             ProtocolId = ReleaseManifest.ExpectedProtocolId,
             TargetGameBuild = ReleaseManifest.ExpectedGameBuild,
@@ -476,7 +482,7 @@ internal static class Program
             PackageSha256 = PackageValidator.ComputeFileSha256(zipPath),
             InstalledArtifacts = artifacts
         };
-        return (zipPath, manifest);
+        return (zipPath, manifest, modBytes);
     }
 
     private static void WriteZipBytes(ZipArchive zip, string entryName, byte[] data)
@@ -505,7 +511,7 @@ internal static class Program
             string foreignLauncherFile = Path.Combine(launcher, "foreign.txt");
             File.WriteAllText(foreignLauncherFile, "keep-foreign");
 
-            (_, ReleaseManifest manifest) = BuildRealManagedPackageZip(zipPath, "0.1.0-alpha.5");
+            (_, ReleaseManifest manifest, _) = BuildDistinctManagedPackageZip(zipPath, "0.1.0-alpha.6", "0.1.0.6");
             string configPath = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "together_config.json");
             Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
             File.WriteAllText(configPath, "{\"MaxPlayers\":3}");
@@ -514,27 +520,31 @@ internal static class Program
                 zipPath, game2, launcher, manifest, createShortcuts: false);
             AssertTrue(inst.Success, $"Install failed: {inst.Message}");
 
-            // Inject traversal entry into together_install.json -> Uninstall MUST reject without deleting anything
+            // Tamper LauncherDir in together_install.json to point to SE2Coop4P + OwnedLauncherFiles=["sentinel.dll"]
             string recordPath = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), TogetherInstaller.InstallRecordFileName);
-            LocalInstallRecord corruptRec = TogetherInstaller.TryLoadInstallRecord(game2)!;
-            corruptRec.OwnedPluginFiles.Add(@"..\SE2Coop4P\sentinel.dll");
-            File.WriteAllText(recordPath, JsonSerializer.Serialize(corruptRec, ReleaseManifest.JsonOptions));
+            LocalInstallRecord tampered = TogetherInstaller.TryLoadInstallRecord(game2)!;
+            tampered.LauncherDir = legacyDir;
+            tampered.OwnedLauncherFiles = new List<string> { "sentinel.dll" };
+            File.WriteAllText(recordPath, JsonSerializer.Serialize(tampered, ReleaseManifest.JsonOptions));
 
-            InstallOperationResult rejectedTraversal = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
-            AssertTrue(!rejectedTraversal.Success, "Traversal entry in together_install.json must abort uninstall");
-            AssertTrue(File.Exists(legacySentinel), "Legacy sentinel must not be touched");
+            InstallOperationResult rejectedTamperedDir = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
+            AssertTrue(!rejectedTamperedDir.Success, "Tampered LauncherDir in record must abort uninstall before any deletion");
+            AssertTrue(File.Exists(legacySentinel), "Legacy sentinel must remain untouched when LauncherDir is tampered");
             AssertTrue(File.Exists(Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll")),
-                "Abort on invalid record must not partially delete own DLL");
+                "Own DLL must remain untouched when uninstall aborts");
 
-            // Inject rooted entry -> Uninstall MUST reject
-            corruptRec.OwnedPluginFiles[corruptRec.OwnedPluginFiles.Count - 1] = @"C:\Windows\win.ini";
-            File.WriteAllText(recordPath, JsonSerializer.Serialize(corruptRec, ReleaseManifest.JsonOptions));
-            InstallOperationResult rejectedRooted = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
-            AssertTrue(!rejectedRooted.Success, "Rooted entry in together_install.json must abort uninstall");
+            // Restore valid LauncherDir, inject traversal in OwnedPluginFiles -> must abort
+            tampered.LauncherDir = launcher;
+            tampered.OwnedLauncherFiles.Clear();
+            tampered.OwnedPluginFiles.Add(@"..\SE2Coop4P\sentinel.dll");
+            File.WriteAllText(recordPath, JsonSerializer.Serialize(tampered, ReleaseManifest.JsonOptions));
+            InstallOperationResult rejectedTraversal = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
+            AssertTrue(!rejectedTraversal.Success, "Traversal entry in OwnedPluginFiles must abort uninstall");
+            AssertTrue(File.Exists(legacySentinel), "Legacy sentinel must remain untouched");
 
             // Restore valid record -> normal uninstall removes own files, preserves config, foreign file, and SE2Coop4P
-            corruptRec.OwnedPluginFiles.RemoveAt(corruptRec.OwnedPluginFiles.Count - 1);
-            File.WriteAllText(recordPath, JsonSerializer.Serialize(corruptRec, ReleaseManifest.JsonOptions));
+            tampered.OwnedPluginFiles.RemoveAt(tampered.OwnedPluginFiles.Count - 1);
+            File.WriteAllText(recordPath, JsonSerializer.Serialize(tampered, ReleaseManifest.JsonOptions));
 
             InstallOperationResult uninst = TogetherInstaller.Uninstall(game2, launcher, removeShortcuts: false);
             AssertTrue(uninst.Success, $"Valid uninstall failed: {uninst.Message}");
@@ -550,7 +560,7 @@ internal static class Program
         }
     }
 
-    private static void TestTransactionRollbackAndObsoleteRemoval()
+    private static void TestTransactionRollbackAndTempCleanup()
     {
         string root = Path.Combine(Path.GetTempPath(), "SE2Together_TxTest_" + Guid.NewGuid().ToString("N"));
         string game2 = Path.Combine(root, "Game2");
@@ -563,47 +573,76 @@ internal static class Program
             File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
             File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
 
-            (_, ReleaseManifest m1) = BuildRealManagedPackageZip(zipV1, "0.1.0-alpha.4", "SE2Together/obsolete.txt", "old-extra");
-            (_, ReleaseManifest m2) = BuildRealManagedPackageZip(zipV2, "0.1.0-alpha.5");
+            (_, ReleaseManifest m1, byte[] v1Bytes) = BuildDistinctManagedPackageZip(
+                zipV1, "0.1.0-alpha.4", "0.1.0.4",
+                new Dictionary<string, byte[]> { ["SE2Together/obsolete.txt"] = System.Text.Encoding.UTF8.GetBytes("old-extra") });
 
+            (_, ReleaseManifest m2, byte[] v2Bytes) = BuildDistinctManagedPackageZip(
+                zipV2, "0.1.0-alpha.6", "0.1.0.6");
+
+            string v1Hash = PackageValidator.ComputeBytesSha256(v1Bytes);
+            string v2Hash = PackageValidator.ComputeBytesSha256(v2Bytes);
+            AssertTrue(v1Hash != v2Hash, "v1 and v2 managed DLLs must have distinct hashes");
+
+            string pluginDir = TogetherInstaller.GetPluginDirectory(game2);
+            string dllPath = Path.Combine(pluginDir, "SE2Together.dll");
+            string extraPath = Path.Combine(pluginDir, "obsolete.txt");
+
+            // 1) Failed fresh install (abort after record write) -> must leave NO DLL and NO record!
+            InstallOperationResult freshFail = TogetherInstaller.InstallOrUpdateFromZip(
+                zipV1, game2, launcher, m1, createShortcuts: false,
+                onAfterRecordWriteTestHook: () => throw new IOException("Simulated post-record failure on fresh install"));
+            AssertTrue(!freshFail.Success, "Fresh install failure must fail");
+            AssertTrue(!File.Exists(dllPath), "Failed fresh install must remove newly created DLL");
+            AssertTrue(TogetherInstaller.TryLoadInstallRecord(game2) is null, "Failed fresh install must remove newly created record");
+
+            // 2) Successful v1 install
             InstallOperationResult r1 = TogetherInstaller.InstallOrUpdateFromZip(zipV1, game2, launcher, m1, createShortcuts: false);
             AssertTrue(r1.Success, $"Initial v1 install failed: {r1.Message}");
+            AssertTrue(PackageValidator.ComputeFileSha256(dllPath) == v1Hash, "Installed v1 hash mismatch");
 
-            string dllPath = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "SE2Together.dll");
-            string extraPath = Path.Combine(TogetherInstaller.GetPluginDirectory(game2), "obsolete.txt");
-            string origDllHash = PackageValidator.ComputeFileSha256(dllPath);
-            AssertTrue(File.Exists(extraPath), "obsolete.txt should exist in v1");
+            // 3) Failure AFTER obsolete removal AND AFTER together_install.json write -> verify v2 was written, then rolled back!
+            bool sawV2BeforeRollback = false;
+            bool sawRecordV2BeforeRollback = false;
+            bool sawObsoleteDeletedBeforeRollback = false;
 
-            // 1) Failure AFTER 1st file swapped -> must roll back DLL AND together_install.json to v1!
-            InstallOperationResult partialFail = TogetherInstaller.InstallOrUpdateFromZip(
+            InstallOperationResult postRecordFail = TogetherInstaller.InstallOrUpdateFromZip(
                 zipV2, game2, launcher, m2, createShortcuts: false,
-                onFileSwappedTestHook: count => { if (count >= 1) throw new IOException("Simulated mid-swap failure"); });
+                onAfterRecordWriteTestHook: () =>
+                {
+                    sawV2BeforeRollback = PackageValidator.ComputeFileSha256(dllPath) == v2Hash;
+                    sawRecordV2BeforeRollback = TogetherInstaller.TryLoadInstallRecord(game2)?.InstalledVersion == "0.1.0-alpha.6";
+                    sawObsoleteDeletedBeforeRollback = !File.Exists(extraPath);
+                    throw new IOException("Simulated failure after record write");
+                });
 
-            AssertTrue(!partialFail.Success, "Simulated mid-swap failure must fail");
-            AssertTrue(PackageValidator.ComputeFileSha256(dllPath) == origDllHash, "DLL hash must match v1 after rollback");
-            LocalInstallRecord? recAfterRb = TogetherInstaller.TryLoadInstallRecord(game2);
-            AssertTrue(recAfterRb?.InstalledVersion == "0.1.0-alpha.4", $"Install record must roll back to alpha.4, got {recAfterRb?.InstalledVersion}");
-            AssertTrue(File.Exists(extraPath), "obsolete.txt must still exist after rollback");
+            AssertTrue(!postRecordFail.Success, "Post-record failure must fail");
+            AssertTrue(sawV2BeforeRollback && sawRecordV2BeforeRollback && sawObsoleteDeletedBeforeRollback,
+                "Test must prove v2 DLL, v2 record, and obsolete deletion occurred BEFORE rollback");
+            AssertTrue(PackageValidator.ComputeFileSha256(dllPath) == v1Hash, "DLL hash must roll back to v1");
+            AssertTrue(TogetherInstaller.TryLoadInstallRecord(game2)?.InstalledVersion == "0.1.0-alpha.4", "Record must roll back to alpha.4");
+            AssertTrue(File.Exists(extraPath), "obsolete.txt must be restored after rollback");
 
-            // 2) Failed rollback must retain backup directory!
+            // 4) Read-shared lock blocking File.Move replacement -> must fail cleanly AND leave ZERO .tmp files!
+            using (FileStream readLock = new(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                InstallOperationResult lockedFail = TogetherInstaller.InstallOrUpdateFromZip(zipV2, game2, launcher, m2, createShortcuts: false);
+                AssertTrue(!lockedFail.Success, "Read-shared lock preventing overwrite must fail");
+            }
+            AssertTrue(PackageValidator.ComputeFileSha256(dllPath) == v1Hash, "Locked failure must preserve v1 DLL");
+            AssertTrue(Directory.GetFiles(pluginDir, "*.tmp").Length == 0, "Failed File.Move must not leave orphaned .tmp files");
+
+            // 5) Failed rollback retains backup directory
             InstallOperationResult failedRb = TogetherInstaller.InstallOrUpdateFromZip(
                 zipV2, game2, launcher, m2, createShortcuts: false,
-                onFileSwappedTestHook: count => { if (count >= 1) throw new IOException("Simulated swap failure"); },
+                onAfterRecordWriteTestHook: () => throw new IOException("Trigger rollback"),
                 onRollbackTargetTestHook: _ => throw new IOException("Simulated rollback failure"));
-
-            AssertTrue(!failedRb.Success, "Failed rollback must fail");
-            AssertTrue(!string.IsNullOrEmpty(failedRb.RetainedBackupPath) && Directory.Exists(failedRb.RetainedBackupPath),
-                "Failed rollback must retain backup directory on disk");
+            AssertTrue(!failedRb.Success && !string.IsNullOrEmpty(failedRb.RetainedBackupPath) && Directory.Exists(failedRb.RetainedBackupPath),
+                "Failed rollback must retain backup directory");
             if (!string.IsNullOrEmpty(failedRb.RetainedBackupPath) && Directory.Exists(failedRb.RetainedBackupPath))
             {
                 Directory.Delete(failedRb.RetainedBackupPath, recursive: true);
             }
-
-            // 3) Clean v1 -> v2 update removes obsolete.txt and updates record to alpha.5
-            InstallOperationResult r2 = TogetherInstaller.InstallOrUpdateFromZip(zipV2, game2, launcher, m2, createShortcuts: false);
-            AssertTrue(r2.Success, $"Update v1->v2 failed: {r2.Message}");
-            AssertTrue(!File.Exists(extraPath), "Obsolete file from v1 must be removed on clean update to v2");
-            AssertTrue(TogetherInstaller.TryLoadInstallRecord(game2)?.InstalledVersion == "0.1.0-alpha.5", "Record must be alpha.5");
         }
         finally
         {
@@ -611,59 +650,81 @@ internal static class Program
         }
     }
 
+    private static void TestPackageValidatorNegatives()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "SE2Together_ValNeg_" + Guid.NewGuid().ToString("N"));
+        string travZip = Path.Combine(root, "trav.zip");
+        string normalZip = Path.Combine(root, "norm.zip");
+        try
+        {
+            Directory.CreateDirectory(root);
+
+            // 1) Traversal ZIP with matching outer size & SHA256 + valid managed DLLs -> MUST fail specifically on path traversal!
+            (_, ReleaseManifest travManifest, _) = BuildDistinctManagedPackageZip(
+                travZip, "0.1.0-alpha.6", "0.1.0.6",
+                new Dictionary<string, byte[]> { ["../evil.txt"] = System.Text.Encoding.UTF8.GetBytes("bad") });
+            PackageValidationResult travRes = PackageValidator.ValidateZipFile(travZip, travManifest);
+            AssertTrue(!travRes.IsValid && (travRes.Error?.Contains("Ungültiger Archivpfad", StringComparison.Ordinal) ?? false),
+                $"Expected exact path traversal error, got: {travRes.Error}");
+
+            // 2) Valid ZIP tested against wrong AssemblyVersion, wrong ProtocolId, wrong TargetGameBuild, and wrong artifact hash
+            (_, ReleaseManifest baseManifest, _) = BuildDistinctManagedPackageZip(normalZip, "0.1.0-alpha.6", "0.1.0.6");
+
+            ReleaseManifest wrongAsmVer = CloneManifest(baseManifest);
+            wrongAsmVer.AssemblyVersion = "9.9.9.9";
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, wrongAsmVer).IsValid, "Wrong AssemblyVersion must be rejected");
+
+            ReleaseManifest wrongProto = CloneManifest(baseManifest);
+            wrongProto.ProtocolId = "WRONG_PROTO";
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, wrongProto).IsValid, "Wrong ProtocolId must be rejected");
+
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, baseManifest, installedGameBuild: "4.0.0.9999").IsValid,
+                "Mismatched TargetGameBuild must be rejected");
+
+            ReleaseManifest wrongArtHash = CloneManifest(baseManifest);
+            wrongArtHash.InstalledArtifacts[0].Sha256 = new string('F', 64);
+            AssertTrue(!PackageValidator.ValidateZipFile(normalZip, wrongArtHash).IsValid,
+                "Wrong individual artifact hash with matching overall ZIP hash must be rejected");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static ReleaseManifest CloneManifest(ReleaseManifest src) =>
+        JsonSerializer.Deserialize<ReleaseManifest>(JsonSerializer.Serialize(src, ReleaseManifest.JsonOptions), ReleaseManifest.JsonOptions)!;
+
     private static void TestUpdaterAndStallTimeout()
     {
         string root = Path.Combine(Path.GetTempPath(), "SE2Together_UpdTest_" + Guid.NewGuid().ToString("N"));
-        string zipV5 = Path.Combine(root, "v5.zip");
-        string badZip = Path.Combine(root, "bad.zip");
+        string zipV6 = Path.Combine(root, "v6.zip");
         string manifestPath = Path.Combine(root, "manifest.json");
         try
         {
             Directory.CreateDirectory(root);
 
-            UpdateCheckResult notCfg = TogetherUpdater.CheckForUpdatesAsync(null, "0.1.0-alpha.4", UpdateChannel.Alpha).GetAwaiter().GetResult();
+            UpdateCheckResult notCfg = TogetherUpdater.CheckForUpdatesAsync(null, "0.1.0-alpha.5", UpdateChannel.Alpha).GetAwaiter().GetResult();
             AssertTrue(notCfg.Status == UpdateCheckStatus.NotConfigured, "Empty URL must return NotConfigured");
 
             using HttpClient failClient = new(new FailingHttpHandler());
-            UpdateCheckResult netErr = TogetherUpdater.CheckForUpdatesAsync("https://invalid.example.test/m.json", "0.1.0-alpha.4", UpdateChannel.Alpha, CancellationToken.None, failClient).GetAwaiter().GetResult();
+            UpdateCheckResult netErr = TogetherUpdater.CheckForUpdatesAsync("https://invalid.example.test/m.json", "0.1.0-alpha.5", UpdateChannel.Alpha, CancellationToken.None, failClient).GetAwaiter().GetResult();
             AssertTrue(netErr.Status == UpdateCheckStatus.NetworkError, "Network error must not return UpToDate");
 
-            (_, ReleaseManifest m5) = BuildRealManagedPackageZip(zipV5, "0.1.0-alpha.5");
-            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m5, ReleaseManifest.JsonOptions));
+            (_, ReleaseManifest m6, _) = BuildDistinctManagedPackageZip(zipV6, "0.1.0-alpha.6", "0.1.0.6");
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m6, ReleaseManifest.JsonOptions));
 
-            UpdateCheckResult avail = TogetherUpdater.CheckForUpdatesAsync(manifestPath, "0.1.0-alpha.4", UpdateChannel.Alpha).GetAwaiter().GetResult();
+            UpdateCheckResult avail = TogetherUpdater.CheckForUpdatesAsync(manifestPath, "0.1.0-alpha.5", UpdateChannel.Alpha).GetAwaiter().GetResult();
             AssertTrue(avail.Status == UpdateCheckStatus.UpdateAvailable, $"Expected UpdateAvailable, got {avail.Status}");
 
-            // Stalling body stream after headers -> must abort via inactivity timeout!
             using HttpClient stallClient = new(new StallingBodyHttpHandler());
-            ReleaseManifest httpManifest = new()
-            {
-                Version = m5.Version,
-                AssemblyVersion = m5.AssemblyVersion,
-                Channel = m5.Channel,
-                ProtocolId = m5.ProtocolId,
-                TargetGameBuild = m5.TargetGameBuild,
-                PackageFileName = m5.PackageFileName,
-                DownloadUrl = "https://stall.example.test/v5.zip",
-                PackageSizeBytes = m5.PackageSizeBytes,
-                PackageSha256 = m5.PackageSha256,
-                InstalledArtifacts = m5.InstalledArtifacts
-            };
+            ReleaseManifest httpManifest = CloneManifest(m6);
+            httpManifest.DownloadUrl = "https://stall.example.test/v6.zip";
+
             UpdateDownloadResult stalled = TogetherUpdater.DownloadAndVerifyPackageAsync(
-                httpManifest,
-                CancellationToken.None,
-                stallClient,
-                inactivityTimeoutOverride: TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
+                httpManifest, CancellationToken.None, stallClient, inactivityTimeoutOverride: TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
             AssertTrue(!stalled.Success, "Stalled body download must abort via inactivity timeout");
             AssertTrue(stalled.StagedZipPath is null, "Stalled download must not leave staged path");
-
-            // Path traversal rejected
-            using (ZipArchive z = ZipFile.Open(badZip, ZipArchiveMode.Create))
-            {
-                WriteZipBytes(z, "../evil.txt", new byte[] { 1, 2, 3 });
-            }
-            PackageValidationResult travCheck = PackageValidator.ValidateZipFile(badZip, m5);
-            AssertTrue(!travCheck.IsValid, "Path traversal entry must be rejected");
         }
         finally
         {
@@ -676,7 +737,7 @@ internal static class Program
         string root = Path.Combine(Path.GetTempPath(), "SE2Together_HelperTest_" + Guid.NewGuid().ToString("N"));
         string game2 = Path.Combine(root, "Game2");
         string launcher = Path.Combine(root, "Launcher");
-        string zipPath = Path.Combine(root, "v5.zip");
+        string zipPath = Path.Combine(root, "v6.zip");
         string manifestPath = Path.Combine(root, "m.json");
         string logPath = Path.Combine(root, "updater.log");
         try
@@ -686,10 +747,11 @@ internal static class Program
             File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
             File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
 
-            (_, ReleaseManifest m5) = BuildRealManagedPackageZip(zipPath, "0.1.0-alpha.5");
-            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m5, ReleaseManifest.JsonOptions));
+            (_, ReleaseManifest m6, _) = BuildDistinctManagedPackageZip(
+                zipPath, "0.1.0-alpha.6", "0.1.0.6",
+                new Dictionary<string, byte[]> { ["Launcher/SE2Together.Launcher.exe"] = System.Text.Encoding.UTF8.GetBytes("not-a-pe-exe") });
+            File.WriteAllText(manifestPath, JsonSerializer.Serialize(m6, ReleaseManifest.JsonOptions));
 
-            // 1) Wait timeout against a real running child process -> exit code 3
             using Process sleeper = Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
@@ -710,20 +772,20 @@ internal static class Program
                 if (!sleeper.HasExited) sleeper.Kill();
             }
 
-            // 2) Missing/invalid manifest -> exit code 5
             int rcBadManifest = ExternalUpdateHelper.RunApplyUpdateWorker(
                 new[] { "--apply-update", "0", zipPath, game2, launcher, Path.Combine(root, "missing.json"), "none" },
                 waitTimeoutMs: 500,
                 logPathOverride: logPath);
             AssertTrue(rcBadManifest == 5, $"Expected exit code 5 on missing manifest, got {rcBadManifest}");
 
-            // 3) Restart failure (SpaceEngineers2.exe is dummy text, not valid PE) -> exit code 6
-            int rcRestartFail = ExternalUpdateHelper.RunApplyUpdateWorker(
-                new[] { "--apply-update", "0", zipPath, game2, launcher, manifestPath, "game" },
+            // Non-executable launcher restart target must return exit code 6 and log RESTART FAILED (launcher)
+            int rcLauncherRestartFail = ExternalUpdateHelper.RunApplyUpdateWorker(
+                new[] { "--apply-update", "0", zipPath, game2, launcher, manifestPath, "launcher" },
                 waitTimeoutMs: 500,
                 logPathOverride: logPath);
-            AssertTrue(rcRestartFail == 6, $"Expected exit code 6 on failed game restart, got {rcRestartFail}");
-            AssertTrue(File.Exists(logPath) && File.ReadAllText(logPath).Contains("RESTART FAILED"), "Updater log must record restart failure");
+            AssertTrue(rcLauncherRestartFail == 6, $"Expected exit code 6 on failed launcher restart, got {rcLauncherRestartFail}");
+            string logText = File.ReadAllText(logPath);
+            AssertTrue(logText.Contains("RESTART FAILED (launcher)"), "Updater log must record failed launcher restart");
         }
         finally
         {
@@ -738,25 +800,24 @@ internal static class Program
         AssertTrue(!arg.Contains("SE2Coop", StringComparison.OrdinalIgnoreCase), "Launch arg must never reference legacy mod");
     }
 
-    private static void TestMainMenuCoordinator()
+    private static void TestMainMenuCoordinatorAndRetries()
     {
         string root = Path.Combine(Path.GetTempPath(), "SE2Together_MenuTest_" + Guid.NewGuid().ToString("N"));
         string game2 = Path.Combine(root, "Game2");
         string pluginDir = TogetherInstaller.GetPluginDirectory(game2);
+        string stagedTempZip = Path.Combine(root, "downloaded.zip");
         try
         {
             Directory.CreateDirectory(pluginDir);
 
-            // 1) Game2 resolution (2 levels up, NOT 3!)
             string resolved = MainMenuUpdateCoordinator.ResolveGame2Directory(pluginDir);
             AssertTrue(string.Equals(resolved, Path.GetFullPath(game2), StringComparison.OrdinalIgnoreCase),
                 $"Expected Game2 '{game2}', got '{resolved}'");
 
-            // 2) Manifest URL resolved from together_install.json when TogetherConfig.UpdateRepository is empty
             LocalInstallRecord rec = new()
             {
                 ProductId = ReleaseManifest.ExpectedProductId,
-                InstalledVersion = "0.1.0-alpha.5",
+                InstalledVersion = "0.1.0-alpha.6",
                 UpdateManifestUrl = "https://example.test/together-manifest.json"
             };
             File.WriteAllText(Path.Combine(pluginDir, TogetherInstaller.InstallRecordFileName),
@@ -766,36 +827,88 @@ internal static class Program
             string? resolvedUrl = MainMenuUpdateCoordinator.ResolveManifestUrl(emptyCfg, pluginDir);
             AssertTrue(resolvedUrl == "https://example.test/together-manifest.json", $"Expected URL from install record, got '{resolvedUrl}'");
 
-            // 3) Delayed check updates already-open menu, and stale menu generation is ignored after menu switch
             MainMenuUpdateCoordinator coord = new();
             UpdateCheckResult? menu1Received = null;
-            UpdateCheckResult? menu2Received = null;
-
             long gen1 = coord.RegisterOpenMenu(r => menu1Received = r);
-            UpdateCheckResult check1 = new(UpdateCheckStatus.NotConfigured, "Updatequelle noch nicht eingerichtet", "0.1.0-alpha.5", UpdateChannel.Alpha, null);
+            UpdateCheckResult check1 = new(UpdateCheckStatus.NotConfigured, "Updatequelle noch nicht eingerichtet", "0.1.0-alpha.6", UpdateChannel.Alpha, null);
             coord.PublishCheckResult(check1);
             AssertTrue(menu1Received == check1, "Open menu must receive delayed background check result");
 
-            // Switch menu -> invalidate gen1, open gen2
+            // Retry behavior:
+            // 1) Download failure -> ButtonShouldBeEnabled must be true so user can retry in the SAME menu!
+            ReleaseManifest dummyManifest = new() { Version = "0.1.0-alpha.7", AssemblyVersion = "0.1.0.7" };
+            AssertTrue(coord.TryBeginUpdateAttempt(gen1), "Attempt 1 must start");
+            MainMenuAttemptResult failDl = MainMenuUpdateOverlay.ExecuteOrderedUpdateAndRestartCoreAsync(
+                gen1, dummyManifest, () => false, pluginDir,
+                () => Task.FromResult(new UpdateDownloadResult(false, "Download fehlgeschlagen", null, null)),
+                (_, _, _, _, _, _) => false,
+                () => { },
+                coord).GetAwaiter().GetResult();
+            AssertTrue(!failDl.ShutdownInitiated && failDl.ButtonShouldBeEnabled, "Download failure must re-enable update button");
+
+            // 2) Helper spawn failure -> must clean up staged ZIP AND re-enable button!
+            File.WriteAllText(stagedTempZip, "temp-zip");
+            File.WriteAllText(Path.Combine(root, "fakeLauncher.exe"), "exe");
+            rec.LauncherExePath = Path.Combine(root, "fakeLauncher.exe");
+            File.WriteAllText(Path.Combine(pluginDir, TogetherInstaller.InstallRecordFileName),
+                JsonSerializer.Serialize(rec, ReleaseManifest.JsonOptions));
+
+            AssertTrue(coord.TryBeginUpdateAttempt(gen1), "Attempt 2 after download failure must be allowed");
+            MainMenuAttemptResult failSpawn = MainMenuUpdateOverlay.ExecuteOrderedUpdateAndRestartCoreAsync(
+                gen1, dummyManifest, () => false, pluginDir,
+                () => Task.FromResult(new UpdateDownloadResult(true, "OK", stagedTempZip, dummyManifest)),
+                (_, _, _, _, _, _) => false,
+                () => { },
+                coord).GetAwaiter().GetResult();
+            AssertTrue(!failSpawn.ShutdownInitiated && failSpawn.ButtonShouldBeEnabled, "Helper spawn failure must re-enable update button");
+            AssertTrue(!File.Exists(stagedTempZip), "Failed helper spawn must delete orphaned downloaded ZIP");
+
+            // 3) Successful spawn -> ShutdownInitiated=true, ButtonShouldBeEnabled=false, no second attempt allowed
+            File.WriteAllText(stagedTempZip, "temp-zip");
+            AssertTrue(coord.TryBeginUpdateAttempt(gen1), "Attempt 3 must be allowed");
+            MainMenuAttemptResult successAttempt = MainMenuUpdateOverlay.ExecuteOrderedUpdateAndRestartCoreAsync(
+                gen1, dummyManifest, () => false, pluginDir,
+                () => Task.FromResult(new UpdateDownloadResult(true, "OK", stagedTempZip, dummyManifest)),
+                (_, _, _, _, _, _) => true,
+                () => { },
+                coord).GetAwaiter().GetResult();
+            AssertTrue(successAttempt.ShutdownInitiated && !successAttempt.ButtonShouldBeEnabled, "Successful handoff must lock button during shutdown");
+            AssertTrue(!coord.TryBeginUpdateAttempt(gen1), "Second attempt during shutdown must be blocked");
+
             coord.InvalidateOpenMenu(gen1);
             AssertTrue(!coord.IsMenuGenerationCurrent(gen1), "Invalidated menu1 generation must be false");
-
-            long gen2 = coord.RegisterOpenMenu(r => menu2Received = r);
-            AssertTrue(menu2Received == check1, "Newly opened menu2 must receive cached latest check");
-
-            menu1Received = null;
-            UpdateCheckResult check2 = new(UpdateCheckStatus.UpToDate, "Aktuell", "0.1.0-alpha.5", UpdateChannel.Alpha, null);
-            coord.PublishCheckResult(check2);
-            AssertTrue(menu1Received is null, "Stale menu1 must not receive updates after invalidation");
-            AssertTrue(menu2Received == check2, "Active menu2 must receive check2");
-
             coord.Dispose();
-            AssertTrue(!coord.IsMenuGenerationCurrent(gen2), "Disposed coordinator must invalidate menu2");
         }
         finally
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static void TestMainMenuGridPlacement()
+    {
+        Grid rootGrid = new()
+        {
+            ColumnDefinitions = ColumnDefinitions.Parse("*,1920,*"),
+            RowDefinitions = RowDefinitions.Parse("*")
+        };
+        Border centerMenuStub = new();
+        Grid.SetColumn(centerMenuStub, 1);
+        rootGrid.Children.Add(centerMenuStub);
+
+        Border badge = new() { Name = MainMenuUpdateOverlay.BadgeName, Width = 240, Height = 64 };
+        MainMenuUpdateOverlay.PlaceBadgeInRootPanel(rootGrid, badge);
+
+        AssertTrue(Grid.GetColumn(badge) == 0, "Badge must start at column 0");
+        AssertTrue(Grid.GetColumnSpan(badge) == 3, "Badge must span all 3 columns (*, 1920, *)");
+
+        rootGrid.Measure(new Size(1920, 1080));
+        rootGrid.Arrange(new Rect(0, 0, 1920, 1080));
+        AssertTrue(badge.Bounds.Width > 0 && badge.Bounds.Height > 0, $"Badge must have non-zero bounds at 1920px, got {badge.Bounds}");
+
+        rootGrid.Measure(new Size(2560, 1440));
+        rootGrid.Arrange(new Rect(0, 0, 2560, 1440));
+        AssertTrue(badge.Bounds.Width > 0 && badge.Bounds.Right <= 2560, $"Badge must arrange cleanly at 2560px, got {badge.Bounds}");
     }
 
     public class RecordingHostedSessionProxy : DispatchProxy

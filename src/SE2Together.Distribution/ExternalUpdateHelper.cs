@@ -224,22 +224,30 @@ public static class ExternalUpdateHelper
             string launcherExe = Path.Combine(launcherDir, "SE2Together.Launcher.exe");
             if (!File.Exists(launcherExe))
             {
-                WriteUpdaterLog(logPath, $"RESTART FAILED (launcher): '{launcherExe}' fehlt.");
+                WriteUpdaterLog(logPath, $"RESTART FAILED (launcher): '{launcherExe}' fehlt. Installation war erfolgreich.");
                 return 6;
             }
 
-            Process? restarted = Process.Start(new ProcessStartInfo
+            try
             {
-                FileName = launcherExe,
-                WorkingDirectory = launcherDir,
-                UseShellExecute = false
-            });
-            if (restarted is null)
+                Process? restarted = Process.Start(new ProcessStartInfo
+                {
+                    FileName = launcherExe,
+                    WorkingDirectory = launcherDir,
+                    UseShellExecute = false
+                });
+                if (restarted is null)
+                {
+                    WriteUpdaterLog(logPath, "RESTART FAILED (launcher): Prozess konnte nicht gestartet werden. Installation war erfolgreich.");
+                    return 6;
+                }
+                WriteUpdaterLog(logPath, $"SUCCESS: Update {manifest.Version} installiert und Launcher neu gestartet (PID={restarted.Id}).");
+            }
+            catch (Exception ex)
             {
-                WriteUpdaterLog(logPath, "RESTART FAILED (launcher): Prozess konnte nicht gestartet werden.");
+                WriteUpdaterLog(logPath, $"RESTART FAILED (launcher): {ex.Message}. Installation war erfolgreich.");
                 return 6;
             }
-            WriteUpdaterLog(logPath, $"SUCCESS: Update {manifest.Version} installiert und Launcher neu gestartet (PID={restarted.Id}).");
         }
         else
         {
