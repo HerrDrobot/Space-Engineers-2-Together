@@ -1271,7 +1271,7 @@ internal static class Program
             TaskCompletionSource<GameSessionID?> lateTcs = new();
             JoinStateSnapshot timedOut = coord.TryJoinByCodeCoreAsync(codeStr, _ => lateTcs.Task, _ => { loadCalls++; return Task.CompletedTask; }, TimeSpan.FromMilliseconds(80)).GetAwaiter().GetResult();
             AssertTrue(timedOut.Phase == JoinPhase.Failed, "Timed out search must fail");
-            GameSessionID fakeId = (GameSessionID)RuntimeHelpers.GetUninitializedObject(typeof(GameSessionID));
+            GameSessionID fakeId = new FakeGameSessionId();
             lateTcs.SetResult(fakeId);
             Thread.Sleep(30);
             AssertTrue(loadCalls == 0, "Late search result after timeout must NOT trigger LoadNetworkClientAsync");
@@ -1306,15 +1306,33 @@ internal static class Program
         MainMenuUpdateOverlay.PlaceBadgeInRootPanel(rootGrid, p2, InGameMenuSessionPanel.PanelName);
         AssertTrue(rootGrid.Children.Count == 1, $"Expected deduplicated 1 panel, got {rootGrid.Children.Count}");
 
+        // Measure/Arrange on *,1920px,* Grid with non-text Border stub (headless Avalonia has no IFontManagerImpl)
+        Border layoutStub = new()
+        {
+            Name = InGameMenuSessionPanel.PanelName,
+            Width = 340,
+            Height = 140,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Bottom
+        };
+        MainMenuUpdateOverlay.PlaceBadgeInRootPanel(rootGrid, layoutStub, InGameMenuSessionPanel.PanelName);
+        AssertTrue(rootGrid.Children.Count == 1, $"Expected deduplicated 1 panel, got {rootGrid.Children.Count}");
+
         rootGrid.Measure(new Size(1920, 1080));
         rootGrid.Arrange(new Rect(0, 0, 1920, 1080));
-        AssertTrue(p2.Bounds.Width > 0 && p2.Bounds.Height > 0 && p2.Bounds.Width < 500,
-            $"Session panel must be compact non-fullscreen in 1920x1080, got {p2.Bounds}");
+        AssertTrue(layoutStub.Bounds.Width > 0 && layoutStub.Bounds.Height > 0 && layoutStub.Bounds.Width < 500,
+            $"Session panel must be compact non-fullscreen in 1920x1080, got {layoutStub.Bounds}");
 
         // Verify Client snapshot hides Host code/invite controls
         HostLobbySnapshot clientSnap = new(1, SessionRole.Client, HostLobbyPhase.Ready, "ClientLobby", true, false, 0, null, "Client", 4, "Verbunden");
         InGameMenuSessionPanel.ApplySnapshotToControls(clientSnap, h1, s1, d1, c1, copy1, inv1);
         AssertTrue(!c1.IsVisible && !copy1.IsVisible && !inv1.IsVisible, "Client mode must not require or show Host code/invite controls");
+    }
+
+    private sealed class FakeGameSessionId : GameSessionID
+    {
+        public override bool Equals(GameSessionID? other) => ReferenceEquals(this, other);
+        public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
     }
 
     public class ConfigurableHostedSessionProxy : DispatchProxy
