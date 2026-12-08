@@ -16,25 +16,38 @@ $ErrorActionPreference = "Stop"
 
 function Invoke-GitChecked {
     param([string]$RepoPath, [string[]]$GitArgs)
-    $out = & git -C $RepoPath @GitArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "git $($GitArgs -join ' ') failed (exit $LASTEXITCODE): $($out -join ' ')"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & git -C $RepoPath @GitArgs 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        throw "git $($GitArgs -join ' ') failed (exit $code): $($out -join ' ')"
     }
     return ($out | Out-String).Trim()
 }
 
 function Invoke-GhCommand {
     param([string[]]$GhArgs)
-    if (-not [string]::IsNullOrWhiteSpace($GhMockScript)) {
-        $out = & $GhMockScript @GhArgs 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "gh-mock $($GhArgs -join ' ') failed (exit $LASTEXITCODE): $($out -join ' ')"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($GhMockScript)) {
+            $out = & $GhMockScript @GhArgs 2>&1
+        } else {
+            $out = & gh @GhArgs 2>&1
         }
-        return ($out | Out-String).Trim()
+        $code = $LASTEXITCODE
     }
-    $out = & gh @GhArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "gh $($GhArgs -join ' ') failed (exit $LASTEXITCODE): $($out -join ' ')"
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        throw "gh $($GhArgs -join ' ') failed (exit $code): $($out -join ' ')"
     }
     return ($out | Out-String).Trim()
 }
