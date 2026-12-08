@@ -170,26 +170,35 @@ try {
     Write-Host "[PASS] Publish_FailedFeedReadbackReportsError"
 } finally { Remove-Item $e5.Root -Recurse -Force -ErrorAction SilentlyContinue }
 
-# 6) Full success: master -> main, tag points to exact sourceCommit, public feed has stageOnly=false & exact hashes
+# 6) Failed branch push must abort before release creation
+$e6FailPush = New-IsolatedPublishEnv -TestName "FailedPush"
+try {
+    git -C $e6FailPush.Work remote set-url origin "Z:\nonexistent_bare_repo\origin.git" | Out-Null
+    $failed = $false
+    try {
+        & $publishScript -Publish -RepoRootOverride $e6FailPush.Work -ExpectedRemoteOverride "Z:\nonexistent_bare_repo\origin.git" -SkipBuildWithStageDir $e6FailPush.Stage -GhMockScript $e6FailPush.GhMock
+    } catch { $failed = $true }
+    Assert-True $failed "Failed branch push must abort"
+    Assert-True ((Get-ChildItem $e6FailPush.Assets).Count -eq 0) "No release may be created when push fails"
+    Write-Host "[PASS] Publish_FailedPushAbortsBeforeRelease"
+} finally { Remove-Item $e6FailPush.Root -Recurse -Force -ErrorAction SilentlyContinue }
+
+# 7) Full success: master -> main, tag points to exact sourceCommit, public feed on bare main has stageOnly=false & exact hashes
 $e6 = New-IsolatedPublishEnv -TestName "FullSuccess" -InitialBranch "master"
 try {
-    # Post-receive hook on bare repo copies updates/alpha.json from main to FeedServe so readback reads the pushed main branch!
-    $hookPath = Join-Path $e6.Bare "hooks\post-receive"
-    $feedOut = (Join-Path $e6.FeedServe "alpha.json").Replace("\", "/")
-    Set-Content $hookPath "#!/bin/sh`ngit show main:updates/alpha.json > `"$feedOut`" 2>/dev/null || true`n" -Encoding ASCII
-
-    $feedReadback = Join-Path $e6.FeedServe "alpha.json"
+    $feedReadback = Join-Path $e6.Work "updates\alpha.json"
     & $publishScript -Publish -Branch "main" -RepoRootOverride $e6.Work -ExpectedRemoteOverride $e6.Bare -SkipBuildWithStageDir $e6.Stage -GhMockScript $e6.GhMock -AssetDownloadBaseUrlOverride ([System.Uri]$e6.Assets).AbsoluteUri -FeedReadbackUrlOverride ([System.Uri]$feedReadback).AbsoluteUri
     Assert-True ($LASTEXITCODE -eq 0) "Full publish should succeed"
 
     $remoteTagCommit = ((git -C $e6.Work ls-remote --tags origin "refs/tags/v$($e6.Version)") -split "\s+")[0]
     Assert-True ($remoteTagCommit -eq $e6.SourceCommit) "Remote tag must point to exact built source commit ($($e6.SourceCommit)), got $remoteTagCommit"
 
-    $publishedFeed = Get-Content $feedReadback -Raw | ConvertFrom-Json
-    Assert-True ($publishedFeed.version -eq $e6.Version) "Published feed version mismatch"
-    Assert-True ($publishedFeed.stageOnly -eq $false) "Published feed must have stageOnly=false"
-    Assert-True ($publishedFeed.packageSha256 -eq $e6.ZipHash) "Published feed SHA256 mismatch"
+    $bareMainFeedRaw = (git -C $e6.Bare show "main:updates/alpha.json") | Out-String
+    $publishedFeed = $bareMainFeedRaw | ConvertFrom-Json
+    Assert-True ($publishedFeed.version -eq $e6.Version) "Published feed version mismatch on bare main"
+    Assert-True ($publishedFeed.stageOnly -eq $false) "Published feed on bare main must have stageOnly=false"
+    Assert-True ($publishedFeed.packageSha256 -eq $e6.ZipHash) "Published feed SHA256 mismatch on bare main"
     Write-Host "[PASS] Publish_MasterToMain_ImmutableTag_AndFeedReadback"
 } finally { Remove-Item $e6.Root -Recurse -Force -ErrorAction SilentlyContinue }
 
-Write-Host "=== Publish-Release.ps1 Tests: 6 passed, 0 failed ==="
+Write-Host "=== Publish-Release.ps1 Tests: 7 passed, 0 failed ==="
