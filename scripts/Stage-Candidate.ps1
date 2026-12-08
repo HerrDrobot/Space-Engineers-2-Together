@@ -1,6 +1,8 @@
 param(
     [string]$Configuration = "Release",
-    [string]$GameDir = $env:SE2_GAME_DIR
+    [string]$GameDir = $env:SE2_GAME_DIR,
+    [string]$FeedUrl = "",
+    [string]$DownloadUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -96,7 +98,8 @@ $manifest = [ordered]@{
     protocolId       = $versionJson.protocolId
     targetGameBuild  = $versionJson.targetGameBuild
     packageFileName  = $zipName
-    downloadUrl      = ""
+    feedUrl          = $FeedUrl
+    downloadUrl      = $DownloadUrl
     packageSizeBytes = $zipSize
     packageSha256    = $zipHash
     gitCommit        = $gitCommit

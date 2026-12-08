@@ -65,6 +65,11 @@ public sealed class MainMenuUpdateCoordinator
         return string.IsNullOrWhiteSpace(installRec?.UpdateManifestUrl) ? null : installRec.UpdateManifestUrl;
     }
 
+    public static (string? ManifestUrl, bool AutoCheckEnabled) ResolveUpdateSource(TogetherConfig config, string pluginDirectory)
+    {
+        return (ResolveManifestUrl(config, pluginDirectory), config.AutoCheckUpdates);
+    }
+
     public long RegisterOpenMenu(Action<UpdateCheckResult> uiUpdater)
     {
         lock (_gate)
@@ -232,7 +237,20 @@ public sealed class MainMenuUpdateOverlay : IDisposable
 
     private void StartBackgroundUpdateCheck()
     {
-        string? manifestUrl = MainMenuUpdateCoordinator.ResolveManifestUrl(_config, _pluginDirectory);
+        (string? manifestUrl, bool autoCheckEnabled) = MainMenuUpdateCoordinator.ResolveUpdateSource(_config, _pluginDirectory);
+
+        if (!autoCheckEnabled)
+        {
+            UpdateCheckResult disabledResult = new(
+                UpdateCheckStatus.NotConfigured,
+                "Automatische Updateprüfung deaktiviert",
+                TogetherProductInfo.CandidateVersion,
+                UpdateChannel.Alpha,
+                null);
+            _logger.Info("[MainMenuUI] Automatic update check skipped (AutoCheckUpdates=false).");
+            _coordinator.PublishCheckResult(disabledResult);
+            return;
+        }
 
         _ = Task.Run(async () =>
         {

@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -68,6 +69,7 @@ internal static class Program
         RunTest("Distribution_ExclusiveTogetherLaunchArgument", TestExclusiveLaunchArg);
         RunTest("MainMenuCoordinator_ResolvesGame2AndManifest_RetriesAfterError_AndIgnoresStale", TestMainMenuCoordinatorAndRetries);
         RunTest("MainMenuOverlay_GridPlacement_Spans1920Viewport", TestMainMenuGridPlacement);
+        RunTest("Distribution_FeedWiring_AutoCheck_DowngradeGuard_AndRealHttpRedirect404", TestFeedWiringAndRealHttpRedirect);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -100,8 +102,8 @@ internal static class Program
     {
         AssertTrue(TogetherProductInfo.ProductName == "Space Engineers 2 Together", "Unexpected ProductName");
         AssertTrue(TogetherProductInfo.AssemblyName == "SE2Together", "Unexpected AssemblyName");
-        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.8", "Unexpected CandidateVersion");
-        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.8", "Unexpected NumericAssemblyVersion");
+        AssertTrue(TogetherProductInfo.CandidateVersion == "0.1.0-alpha.9", "Unexpected CandidateVersion");
+        AssertTrue(TogetherProductInfo.NumericAssemblyVersion == "0.1.0.9", "Unexpected NumericAssemblyVersion");
         AssertTrue(TogetherProductInfo.ExpectedGameBuild == ReleaseManifest.ExpectedGameBuild, "ExpectedGameBuild must match ReleaseManifest.ExpectedGameBuild");
         AssertTrue(ReleaseManifest.ExpectedGameBuild == "4.1.1.84", "Target game build must be 4.1.1.84");
         AssertTrue(!TogetherProductInfo.ProtocolId.Contains("Coop", StringComparison.OrdinalIgnoreCase), "ProtocolId must not use legacy name");
@@ -115,7 +117,8 @@ internal static class Program
             TogetherConfig cfg = TogetherConfig.LoadOrCreate(tempDir);
             AssertTrue(cfg.MaxPlayers == 4, $"Expected MaxPlayers=4, got {cfg.MaxPlayers}");
             AssertTrue(cfg.DefaultLobbyVisibility == "FriendsOnly", $"Expected FriendsOnly, got {cfg.DefaultLobbyVisibility}");
-            AssertTrue(!cfg.IsUpdaterConfigured, "Updater must be disabled when UpdateRepository is empty");
+            AssertTrue(cfg.AutoCheckUpdates, "AutoCheckUpdates should default to true so installed feed works");
+            AssertTrue(!cfg.IsCustomRepositoryConfigured, "Custom repository must be false when UpdateRepository is empty");
             AssertTrue(File.Exists(Path.Combine(tempDir, TogetherProductInfo.ConfigFileName)), "together_config.json not created");
         }
         finally
@@ -943,6 +946,172 @@ internal static class Program
         rootGrid.Measure(new Size(2560, 1440));
         rootGrid.Arrange(new Rect(0, 0, 2560, 1440));
         AssertTrue(badge.Bounds.Width > 0 && badge.Bounds.Right <= 2560, $"Badge must arrange cleanly at 2560px, got {badge.Bounds}");
+    }
+
+    private static int GetFreeTcpPort()
+    {
+        using TcpListener l = new(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+
+    private static void TestFeedWiringAndRealHttpRedirect()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "SE2Together_HttpFeedTest_" + Guid.NewGuid().ToString("N"));
+        string game2 = Path.Combine(root, "Game2");
+        string launcher = Path.Combine(root, "Launcher");
+        string zipV8 = Path.Combine(root, "v8.zip");
+        string zipV9 = Path.Combine(root, "v9.zip");
+        try
+        {
+            Directory.CreateDirectory(game2);
+            Directory.CreateDirectory(launcher);
+            File.WriteAllText(Path.Combine(game2, "SpaceEngineers2.exe"), "exe");
+            File.WriteAllText(Path.Combine(game2, "VRage.Library.dll"), "dll");
+
+            int port = GetFreeTcpPort();
+            string baseUrl = $"http://127.0.0.1:{port}/";
+            string feedUrl = baseUrl + "updates/alpha.json";
+            string redirectDownloadUrl = baseUrl + "releases/download/v0.1.0-alpha.9/SE2Together-0.1.0-alpha.9-stage.zip";
+            string cdnPath = "/cdn/SE2Together-0.1.0-alpha.9-stage.zip";
+
+            (_, ReleaseManifest m8, _) = BuildDistinctManagedPackageZip(zipV8, "0.1.0-alpha.8", "0.1.0.8");
+            m8.FeedUrl = feedUrl;
+
+            (_, ReleaseManifest m9, byte[] v9DllBytes) = BuildDistinctManagedPackageZip(zipV9, "0.1.0-alpha.9", "0.1.0.9");
+            m9.FeedUrl = feedUrl;
+            m9.DownloadUrl = redirectDownloadUrl;
+            byte[] zipV9Bytes = File.ReadAllBytes(zipV9);
+            string feedJson = JsonSerializer.Serialize(m9, ReleaseManifest.JsonOptions);
+
+            // 1) Fresh install sets LocalInstallRecord.UpdateManifestUrl
+            string pluginDir = TogetherInstaller.GetPluginDirectory(game2);
+            Directory.CreateDirectory(pluginDir);
+            string configPath = Path.Combine(pluginDir, "together_config.json");
+            File.WriteAllText(configPath, "{\"MaxPlayers\":3,\"AutoCheckUpdates\":true,\"UpdateRepository\":\"\"}");
+
+            InstallOperationResult instV8 = TogetherInstaller.InstallOrUpdateFromZip(
+                zipV8, game2, launcher, m8, updateManifestUrl: feedUrl, createShortcuts: false);
+            AssertTrue(instV8.Success, $"Initial v8 install failed: {instV8.Message}");
+
+            TogetherConfig cfg = TogetherConfig.LoadOrCreate(pluginDir);
+            (string? resolvedFeed, bool autoEnabled) = MainMenuUpdateCoordinator.ResolveUpdateSource(cfg, pluginDir);
+            AssertTrue(resolvedFeed == feedUrl, $"Expected resolved feed '{feedUrl}', got '{resolvedFeed}'");
+            AssertTrue(autoEnabled, "AutoCheckUpdates=true must remain enabled when feed comes from install record");
+
+            // User disabling AutoCheckUpdates must be respected while preserving feed URL
+            cfg.AutoCheckUpdates = false;
+            (string? resolvedWhenOff, bool autoOff) = MainMenuUpdateCoordinator.ResolveUpdateSource(cfg, pluginDir);
+            AssertTrue(resolvedWhenOff == feedUrl && !autoOff, "AutoCheckUpdates=false must be respected");
+
+            // 2) Start real local HttpListener with no-cache check, 302 redirect, and 404
+            bool sawNoCacheHeader = false;
+            bool sawRedirectHit = false;
+            bool sawCdnHit = false;
+
+            using HttpListener listener = new();
+            listener.Prefixes.Add(baseUrl);
+            listener.Start();
+
+            using CancellationTokenSource serverCts = new();
+            Task serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.Token.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try
+                    {
+                        ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+
+                    string path = ctx.Request.Url?.AbsolutePath ?? "/";
+                    if (path == "/updates/alpha.json")
+                    {
+                        string? cc = ctx.Request.Headers["Cache-Control"];
+                        if (!string.IsNullOrEmpty(cc) && cc.Contains("no-cache", StringComparison.OrdinalIgnoreCase))
+                        {
+                            sawNoCacheHeader = true;
+                        }
+                        byte[] buf = System.Text.Encoding.UTF8.GetBytes(feedJson);
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "application/json";
+                        ctx.Response.ContentLength64 = buf.Length;
+                        await ctx.Response.OutputStream.WriteAsync(buf).ConfigureAwait(false);
+                    }
+                    else if (path == "/releases/download/v0.1.0-alpha.9/SE2Together-0.1.0-alpha.9-stage.zip")
+                    {
+                        sawRedirectHit = true;
+                        ctx.Response.StatusCode = 302;
+                        ctx.Response.RedirectLocation = baseUrl.TrimEnd('/') + cdnPath;
+                    }
+                    else if (path == cdnPath)
+                    {
+                        sawCdnHit = true;
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "application/zip";
+                        ctx.Response.ContentLength64 = zipV9Bytes.Length;
+                        await ctx.Response.OutputStream.WriteAsync(zipV9Bytes).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 404;
+                    }
+                    ctx.Response.Close();
+                }
+            }, serverCts.Token);
+
+            try
+            {
+                // 404 must report NetworkError, NOT UpToDate
+                UpdateCheckResult notFoundRes = TogetherUpdater.CheckForUpdatesAsync(
+                    baseUrl + "updates/missing.json", "0.1.0-alpha.8", UpdateChannel.Alpha).GetAwaiter().GetResult();
+                AssertTrue(notFoundRes.Status == UpdateCheckStatus.NetworkError, $"404 must return NetworkError, got {notFoundRes.Status}");
+
+                // Live alpha.json check
+                UpdateCheckResult avail = TogetherUpdater.CheckForUpdatesAsync(
+                    resolvedFeed, "0.1.0-alpha.8", UpdateChannel.Alpha).GetAwaiter().GetResult();
+                AssertTrue(avail.Status == UpdateCheckStatus.UpdateAvailable && avail.AvailableManifest?.Version == "0.1.0-alpha.9",
+                    $"Expected UpdateAvailable alpha.9, got {avail.Status}");
+                AssertTrue(sawNoCacheHeader, "Manifest request must send Cache-Control: no-cache");
+
+                // Download following 302 redirect + install alpha.9
+                UpdateDownloadResult dl = TogetherUpdater.DownloadAndVerifyPackageAsync(
+                    avail.AvailableManifest!, installedGameBuild: ReleaseManifest.ExpectedGameBuild).GetAwaiter().GetResult();
+                AssertTrue(dl.Success && dl.StagedZipPath is not null, $"HTTP redirect download failed: {dl.Message}");
+                AssertTrue(sawRedirectHit && sawCdnHit, "Download must follow 302 redirect to CDN endpoint");
+
+                InstallOperationResult upg = TogetherInstaller.InstallOrUpdateFromZip(
+                    dl.StagedZipPath!, game2, launcher, avail.AvailableManifest!, createShortcuts: false);
+                AssertTrue(upg.Success, $"Upgrade v8->v9 failed: {upg.Message}");
+                if (File.Exists(dl.StagedZipPath!)) File.Delete(dl.StagedZipPath!);
+
+                // Config & feed URL preserved
+                TogetherConfig cfgAfter = TogetherConfig.LoadOrCreate(pluginDir);
+                AssertTrue(cfgAfter.MaxPlayers == 3, "together_config.json MaxPlayers must be preserved after update");
+                AssertTrue(TogetherInstaller.TryLoadInstallRecord(game2)?.UpdateManifestUrl == feedUrl, "Feed URL must be preserved after update");
+
+                // Older setup/package (alpha.8) must NOT silently downgrade installed alpha.9
+                InstallOperationResult downgradeBlocked = TogetherInstaller.InstallOrUpdateFromZip(
+                    zipV8, game2, launcher, m8, createShortcuts: false, allowDowngrade: false);
+                AssertTrue(!downgradeBlocked.Success, "Downgrade from alpha.9 to alpha.8 must be blocked by default");
+                AssertTrue(TogetherInstaller.TryLoadInstallRecord(game2)?.InstalledVersion == "0.1.0-alpha.9",
+                    "Installed version must remain alpha.9 after blocked downgrade");
+            }
+            finally
+            {
+                serverCts.Cancel();
+                listener.Stop();
+                try { serverTask.Wait(1000); } catch { }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 
     public class RecordingHostedSessionProxy : DispatchProxy

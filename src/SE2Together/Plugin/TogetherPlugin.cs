@@ -58,7 +58,7 @@ public sealed class TogetherPlugin : IPlugin, IDisposable
         }
 
         _config = TogetherConfig.LoadOrCreate(_pluginDirectory, msg => _logger.Warn(msg));
-        _logger.Info($"Config loaded: MaxPlayers={_config.MaxPlayers}, DefaultLobbyVisibility={_config.DefaultLobbyVisibility}, DisableAutoPauseInMultiplayer={_config.DisableAutoPauseInMultiplayer}, UpdaterConfigured={_config.IsUpdaterConfigured}");
+        _logger.Info($"Config loaded: MaxPlayers={_config.MaxPlayers}, DefaultLobbyVisibility={_config.DefaultLobbyVisibility}, DisableAutoPauseInMultiplayer={_config.DisableAutoPauseInMultiplayer}, AutoCheckUpdates={_config.AutoCheckUpdates}, CustomRepoConfigured={_config.IsCustomRepositoryConfigured}");
 
         _sessionBridge = new NativeSessionBridge(_config, _logger);
         _mainMenuOverlay = new MainMenuUpdateOverlay(_config, _logger, _pluginDirectory);

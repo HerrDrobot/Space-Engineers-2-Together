@@ -126,6 +126,7 @@ public static class TogetherInstaller
         string? updateManifestUrl = null,
         bool createShortcuts = true,
         bool allowSelfLauncherOverwrite = true,
+        bool allowDowngrade = false,
         Action<int>? onFileSwappedTestHook = null,
         Action<string>? onRollbackTargetTestHook = null,
         Action? onAfterRecordWriteTestHook = null)
@@ -185,6 +186,18 @@ public static class TogetherInstaller
 
                 Directory.CreateDirectory(pluginDir);
                 LocalInstallRecord? existing = TryLoadInstallRecord(game.Game2Dir);
+
+                if (!allowDowngrade &&
+                    existing is not null &&
+                    SemVerVersion.TryParse(existing.InstalledVersion, out SemVerVersion installedSv) &&
+                    SemVerVersion.TryParse(manifest.Version, out SemVerVersion incomingSv) &&
+                    incomingSv < installedSv)
+                {
+                    return new InstallOperationResult(
+                        false,
+                        $"Downgrade abgelehnt: Installierte Version ({existing.InstalledVersion}) ist neuer als das Paket ({manifest.Version}).",
+                        null);
+                }
 
                 // Plan new owned files
                 List<string> newOwnedPluginFiles = new();

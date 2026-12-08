@@ -214,6 +214,13 @@ public sealed class SetupForm : Form
         string tempZip = Path.Combine(Path.GetTempPath(), $"SE2Together_SetupPayload_{Guid.NewGuid():N}.zip");
         try
         {
+            if (_embeddedManifest is null)
+            {
+                _statusLabel.ForeColor = Color.LightCoral;
+                _statusLabel.Text = "Eingebettetes Updatemanifest (Payload.manifest.json) fehlt in dieser Setup-Datei.";
+                return;
+            }
+
             if (!ExtractEmbeddedPayload(tempZip))
             {
                 _statusLabel.ForeColor = Color.LightCoral;
@@ -221,11 +228,13 @@ public sealed class SetupForm : Form
                 return;
             }
 
+            string? feedUrl = string.IsNullOrWhiteSpace(_embeddedManifest.FeedUrl) ? null : _embeddedManifest.FeedUrl;
             InstallOperationResult result = TogetherInstaller.InstallOrUpdateFromZip(
                 tempZip,
                 game2Dir,
                 TogetherInstaller.GetDefaultLauncherDirectory(),
                 manifest: _embeddedManifest,
+                updateManifestUrl: feedUrl,
                 createShortcuts: _shortcutCheckBox.Checked,
                 allowSelfLauncherOverwrite: true);
 

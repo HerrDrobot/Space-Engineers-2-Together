@@ -21,12 +21,12 @@ public sealed class TogetherConfig
     public bool DisableAutoPauseInMultiplayer { get; set; } = true;
     public bool EnableDistanceDiagnostics { get; set; } = true;
     public int DiagnosticSampleIntervalMs { get; set; } = 1000;
-    public bool AutoCheckUpdates { get; set; } = false;
+    public bool AutoCheckUpdates { get; set; } = true;
     public string UpdateRepository { get; set; } = string.Empty;
 
     [JsonIgnore]
-    public bool IsUpdaterConfigured =>
-        AutoCheckUpdates && !string.IsNullOrWhiteSpace(UpdateRepository);
+    public bool IsCustomRepositoryConfigured =>
+        !string.IsNullOrWhiteSpace(UpdateRepository);
 
     public void Normalize()
     {
@@ -38,11 +38,9 @@ public sealed class TogetherConfig
             DefaultLobbyVisibility = "FriendsOnly";
         }
 
-        // Without an explicitly configured Together repository, updates remain cleanly disabled.
         if (string.IsNullOrWhiteSpace(UpdateRepository))
         {
             UpdateRepository = string.Empty;
-            AutoCheckUpdates = false;
         }
     }
 

@@ -35,6 +35,7 @@ public sealed class ReleaseManifest
     public string ProtocolId { get; set; } = ExpectedProtocolId;
     public string TargetGameBuild { get; set; } = ExpectedGameBuild;
     public string PackageFileName { get; set; } = string.Empty;
+    public string FeedUrl { get; set; } = string.Empty;
     public string DownloadUrl { get; set; } = string.Empty;
     public long PackageSizeBytes { get; set; }
     public string PackageSha256 { get; set; } = string.Empty;

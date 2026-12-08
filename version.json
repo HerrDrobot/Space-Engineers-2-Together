@@ -1,10 +1,14 @@
 {
   "productName": "Space Engineers 2 Together",
   "assemblyName": "SE2Together",
-  "candidateVersion": "0.1.0-alpha.8",
-  "assemblyVersion": "0.1.0.8",
+  "candidateVersion": "0.1.0-alpha.9",
+  "assemblyVersion": "0.1.0.9",
   "protocolId": "SE2TOGETHER_PROTO_V1",
   "targetGameBuild": "4.1.1.84",
   "packagePrefix": "SE2Together-",
-  "updateRepository": ""
+  "updateRepository": "",
+  "plannedGitHubRepo": "HerrDrobot/Space-Engineers-2-Together",
+  "feedBranch": "main",
+  "alphaFeedPath": "updates/alpha.json",
+  "stableFeedPath": "updates/stable.json"
 }

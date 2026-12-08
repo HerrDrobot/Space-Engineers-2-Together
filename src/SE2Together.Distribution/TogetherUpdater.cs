@@ -35,7 +35,10 @@ public sealed record UpdateDownloadResult(
 /// </summary>
 public static class TogetherUpdater
 {
-    private static readonly HttpClient SharedHttpClient = new()
+    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = true
+    })
     {
         Timeout = Timeout.InfiniteTimeSpan
     };
@@ -89,7 +92,14 @@ public static class TogetherUpdater
             else
             {
                 HttpClient client = httpClientOverride ?? SharedHttpClient;
-                using HttpResponseMessage resp = await client.GetAsync(manifestUrl, timeoutCts.Token).ConfigureAwait(false);
+                using HttpRequestMessage req = new(HttpMethod.Get, manifestUrl);
+                req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
+                {
+                    NoCache = true,
+                    NoStore = true
+                };
+                req.Headers.Pragma.ParseAdd("no-cache");
+                using HttpResponseMessage resp = await client.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
                 json = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             }
