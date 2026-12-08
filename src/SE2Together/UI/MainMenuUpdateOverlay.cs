@@ -18,6 +18,7 @@ using Keen.VRage.UI.EngineComponents;
 using Keen.VRage.UI.Screens;
 using SE2Together.Core;
 using SE2Together.Distribution;
+using SE2Together.Session;
 
 namespace SE2Together.UI;
 
